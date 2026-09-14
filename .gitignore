@@ -1,0 +1,47 @@
+# Environment & Secrets (NEVER COMMIT)
+.env
+.env.*
+client_secret.json
+client_secrets.json
+client_secret*.json
+token.json
+token.pickle
+*.pickle
+cookies.txt
+
+# Media & Temporary Files (Avoid hitting Git file size limits)
+downloads/
+output/
+scratch/
+*.mp4
+*.m4a
+*.webm
+*.wav
+*.ass
+*.tar.gz
+*.zip
+
+# ML Models & Binary Weights
+models/
+*.tflite
+
+# Local Runtime State & Logs
+*.log
+autopilot.log
+processed_videos.json
+processed_videos.txt
+
+# Virtual Environment & Python cache
+.venv/
+env/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# IDE & OS Configuration
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

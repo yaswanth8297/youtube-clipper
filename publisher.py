@@ -1,0 +1,277 @@
+import os
+import pickle
+import time
+from typing import Any, Dict, List, Optional
+from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+# YouTube Data API upload scope
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+def format_short_title(raw_title: str, max_length: int = 100) -> str:
+    """Formats title ensuring '#Shorts' is included and length <= max_length."""
+    clean = raw_title.strip()
+    if "#shorts" not in clean.lower():
+        hashtag = " #Shorts"
+        if len(clean) + len(hashtag) <= max_length:
+            return clean + hashtag
+        else:
+            truncated = clean[: max_length - len(hashtag)].rstrip()
+            return truncated + hashtag
+    return clean[:max_length]
+
+
+def build_short_description(
+    title: str,
+    creator_name: Optional[str] = None,
+    source_url: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+) -> str:
+    """Builds an SEO-optimized YouTube Shorts description with credits and hashtags."""
+    lines = [
+        f"{title.strip()}",
+        "",
+        "🔥 Best stream highlight curated automatically with AI!",
+    ]
+    if creator_name and source_url:
+        lines.extend([
+            "",
+            f"👑 Credit to Creator: {creator_name}",
+            f"📺 Watch Full Stream: {source_url}",
+        ])
+    elif source_url:
+        lines.extend([
+            "",
+            f"📺 Original Stream: {source_url}",
+        ])
+
+    lines.extend([
+        "",
+        "Subscribe for daily viral stream highlights & gaming clips! 🚀",
+        "",
+        "#Shorts #Gaming #Highlights #StreamHighlights #ViralClips",
+    ])
+    return "\n".join(lines)
+
+
+class YouTubePublisher:
+    """Handles OAuth 2.0 authentication and automated YouTube Shorts publishing."""
+
+    _last_upload_time: float = 0.0
+
+    def __init__(
+        self,
+        client_secrets_file: str = "client_secret.json",
+        token_file: str = "token.pickle",
+    ):
+        # Auto-detect client secrets file if alternative standard name exists
+        resolved_secrets = client_secrets_file
+        if not os.path.exists(resolved_secrets):
+            base_s = os.path.basename(resolved_secrets)
+            if base_s in ("client_secret.json", "client_secrets.json"):
+                alt_secrets = "client_secrets.json" if base_s == "client_secret.json" else "client_secret.json"
+                if os.path.exists(alt_secrets):
+                    resolved_secrets = alt_secrets
+
+        # Auto-detect token file if alternative standard name exists
+        resolved_token = token_file
+        if not os.path.exists(resolved_token):
+            base_t = os.path.basename(resolved_token)
+            if base_t in ("token.pickle", "token.json"):
+                alt_token = "token.json" if base_t == "token.pickle" else "token.pickle"
+                if os.path.exists(alt_token):
+                    resolved_token = alt_token
+
+        self.client_secrets_file = os.path.abspath(resolved_secrets)
+        self.token_file = os.path.abspath(resolved_token)
+        self._last_upload_time = 0.0
+        self.credentials = self._authenticate()
+        self.youtube = build("youtube", "v3", credentials=self.credentials)
+
+    def _authenticate(self):
+        """Loads cached OAuth credentials or initiates browser authorization."""
+        creds = None
+
+        # 1. Check for cached token file
+        if os.path.exists(self.token_file):
+            try:
+                if self.token_file.endswith(".json"):
+                    from google.oauth2.credentials import Credentials
+                    creds = Credentials.from_authorized_user_file(self.token_file, SCOPES)
+                else:
+                    with open(self.token_file, "rb") as token:
+                        creds = pickle.load(token)
+            except Exception as e:
+                print(f"[Publisher] Warning: Failed to load cached token from {self.token_file}: {e}")
+                creds = None
+
+        # 2. Refresh expired token or run new authorization flow
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                print("[Publisher] Refreshing expired OAuth 2.0 access token...")
+                try:
+                    creds.refresh(Request())
+                except Exception as e:
+                    print(f"[Publisher] Token refresh failed ({e}). Re-initiating authorization...")
+                    creds = None
+
+            if not creds:
+                if not os.path.exists(self.client_secrets_file):
+                    raise FileNotFoundError(
+                        f"OAuth client secret file not found: {self.client_secrets_file}. "
+                        "Please place your Google Cloud client_secret.json (or client_secrets.json) in the project root."
+                    )
+
+                print(f"\n[Publisher] Initiating OAuth 2.0 login flow with {self.client_secrets_file}...")
+                print("[Publisher] A browser window will open to authorize YouTube Upload permissions.")
+                flow = InstalledAppFlow.from_client_secrets_file(
+                    self.client_secrets_file,
+                    scopes=SCOPES,
+                )
+                creds = flow.run_local_server(port=0)
+
+            # 3. Cache valid credentials for subsequent runs
+            os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
+            if self.token_file.endswith(".json"):
+                with open(self.token_file, "w", encoding="utf-8") as token:
+                    token.write(creds.to_json())
+            else:
+                with open(self.token_file, "wb") as token:
+                    pickle.dump(creds, token)
+            print(f"[Publisher] OAuth 2.0 token successfully saved to {self.token_file}")
+
+        return creds
+
+    def upload_short(
+        self,
+        video_path: str,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        category_id: str = "20",
+        privacy_status: str = "public",
+        metadata: Optional[Dict[str, Any]] = None,
+        cooldown_seconds: int = 120,
+    ) -> Dict[str, Any]:
+        """Uploads a video to YouTube as a Short using resumable chunked upload.
+
+        Args:
+            video_path: Path to the 9:16 vertical MP4 video.
+            title: Catchy title for the Short (or extracted from metadata).
+            description: Description text (or extracted from metadata).
+            tags: List of video tags (e.g. ['DrDonut', 'Minecraft', 'Shorts']).
+            category_id: YouTube category ID ('20' for Gaming).
+            privacy_status: 'public', 'private', or 'unlisted' (default: 'public').
+            metadata: Optional dictionary with 'title', 'description', 'tags', 'hashtags'.
+
+        Returns:
+            Dictionary containing 'id', 'url', 'shorts_url', 'title', and 'privacy_status'.
+        """
+        video_path = os.path.abspath(video_path)
+        if not os.path.exists(video_path):
+            raise FileNotFoundError(f"Video file not found: {video_path}")
+
+        # Extract values from metadata dictionary if provided
+        if metadata:
+            if not title and metadata.get("title"):
+                title = metadata["title"]
+            if not description and metadata.get("description"):
+                desc_text = metadata["description"].strip()
+                hashtags_text = metadata.get("hashtags", "#DrDonut #Minecraft #Shorts").strip()
+                description = f"{desc_text}\n\n{hashtags_text}"
+            if not tags and metadata.get("tags"):
+                tags = metadata["tags"]
+            if "privacy_status" in metadata:
+                privacy_status = metadata["privacy_status"]
+            if "category_id" in metadata:
+                category_id = str(metadata["category_id"])
+
+        # Format title and description with #Shorts hashtag
+        raw_title = title or "DrDonut Stream Highlight"
+        final_title = format_short_title(raw_title)
+        
+        final_desc = (description or "DrDonut Stream Highlight!\n\nSubscribe for daily clips!").strip()
+        if "#shorts" not in final_desc.lower():
+            final_desc = f"{final_desc}\n\n#Shorts"
+
+        raw_tags = tags or ["DrDonut", "Minecraft", "LifestealSMP", "MinecraftPVP", "Shorts"]
+        final_tags = [str(t).strip().lstrip("#") for t in raw_tags if str(t).strip()]
+        if "Shorts" not in final_tags:
+            final_tags.append("Shorts")
+
+        body = {
+            "snippet": {
+                "title": final_title,
+                "description": final_desc,
+                "tags": final_tags,
+                "categoryId": str(category_id),
+            },
+            "status": {
+                "privacyStatus": privacy_status.lower(),
+                "selfDeclaredMadeForKids": False,
+            },
+        }
+
+        # Enforce upload cooldown between consecutive uploads to avoid spam triggers
+        if cooldown_seconds > 0 and self._last_upload_time > 0:
+            elapsed = time.time() - self._last_upload_time
+            if elapsed < cooldown_seconds:
+                remaining = int(cooldown_seconds - elapsed) + 1
+                print(f"\n[Publisher] Enforcing {remaining}s cooldown between uploads to satisfy YouTube anti-spam limits...")
+                for s in range(remaining, 0, -10):
+                    print(f"  * Cooldown remaining: {s}s...")
+                    time.sleep(min(10, s))
+                print("  * Cooldown complete. Proceeding with upload.\n")
+
+        print("\n" + "=" * 80)
+        print("  YOUTUBE PUBLISHER - UPLOADING SHORT")
+        print("=" * 80)
+        print(f"  * Title        : {final_title}")
+        print(f"  * Category ID  : {category_id} ({'Gaming' if category_id == '20' else 'Entertainment'})")
+        print(f"  * Privacy      : {privacy_status.upper()}")
+        print(f"  * File Path    : {video_path} ({os.path.getsize(video_path) / (1024 * 1024):.2f} MB)")
+        print("=" * 80)
+
+        # 4MB chunk size for reliable resumable upload
+        media = MediaFileUpload(
+            video_path,
+            chunksize=1024 * 1024 * 4,
+            resumable=True,
+            mimetype="video/mp4",
+        )
+
+        request = self.youtube.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media,
+        )
+
+        response = None
+        while response is None:
+            status, response = request.next_chunk()
+            if status:
+                progress = int(status.progress() * 100)
+                print(f"  * Upload progress: {progress}%")
+
+        video_id = response.get("id")
+        self._last_upload_time = time.time()
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        shorts_url = f"https://www.youtube.com/shorts/{video_id}"
+
+        print("=" * 80)
+        print(f"  UPLOAD COMPLETE! Video ID: {video_id}")
+        print(f"  * YouTube Watch URL : {watch_url}")
+        print(f"  * YouTube Shorts URL: {shorts_url}")
+        print(f"  * Current Status    : {privacy_status.upper()}")
+        print("=" * 80 + "\n")
+
+        return {
+            "id": video_id,
+            "url": watch_url,
+            "shorts_url": shorts_url,
+            "title": final_title,
+            "privacy_status": privacy_status,
+        }

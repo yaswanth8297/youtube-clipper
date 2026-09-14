@@ -1,0 +1,13 @@
+yt-dlp
+faster-whisper
+librosa
+numpy
+requests
+google-genai
+python-dotenv
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+mediapipe
+opencv-python
+apscheduler

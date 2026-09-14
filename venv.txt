@@ -1,0 +1,4 @@
+.\.venv\Scripts\Activate.ps1
+python test_pipeline.py
+https://www.youtube.com/live/2IeXDEOcbSg?si=xgwCRSF__cCQNxpm
+https://www.youtube.com/watch?v=NiPC7QofmXI

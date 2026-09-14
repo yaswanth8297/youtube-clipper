@@ -1,0 +1,337 @@
+import contextlib
+import os
+import shutil
+import subprocess
+from typing import Any, Dict, List, Optional, Tuple
+import yt_dlp
+
+
+def find_ffmpeg_dir() -> Optional[str]:
+    """Finds the directory containing ffmpeg and ffprobe executables."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        return os.path.dirname(os.path.abspath(ffmpeg_bin))
+
+    # Check Windows WinGet packages directory
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        winget_dir = os.path.join(local_app_data, "Microsoft", "WinGet", "Packages")
+        if os.path.exists(winget_dir):
+            for root, _, files in os.walk(winget_dir):
+                if "ffmpeg.exe" in files:
+                    return root
+
+    # Common Windows install locations
+    common_paths = [
+        r"C:\ffmpeg\bin",
+        r"C:\Program Files\ffmpeg\bin",
+        os.path.expandvars(r"%USERPROFILE%\scoop\shims"),
+        os.path.expandvars(r"%ProgramData%\chocolatey\bin"),
+    ]
+    for p in common_paths:
+        if os.path.exists(os.path.join(p, "ffmpeg.exe")):
+            return p
+
+    return None
+
+
+class YouTubeIngestion:
+    """Handles YouTube video metadata extraction, heatmap parsing, and stream ingestion."""
+    _cached_browser_choice: Optional[Tuple[str, ...]] = None
+    _browser_checked: bool = False
+
+    def __init__(self, url: str, download_dir: str = "downloads"):
+        self.url = url
+        self.download_dir = os.path.abspath(download_dir)
+        os.makedirs(self.download_dir, exist_ok=True)
+        self._info_cache: Optional[Dict[str, Any]] = None
+
+        # Ensure ffmpeg is discovered and on PATH
+        self.ffmpeg_dir = find_ffmpeg_dir()
+        if self.ffmpeg_dir and self.ffmpeg_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = self.ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+
+    @staticmethod
+    def _apply_cookies(ydl_opts: Dict[str, Any]) -> None:
+        """Configures cookies: prefers cookies.txt in project root if present, else Chrome browser."""
+        project_root = os.path.dirname(os.path.abspath(__file__))
+        cookie_file = os.path.join(project_root, "cookies.txt")
+        if os.path.exists(cookie_file) or os.path.exists("cookies.txt"):
+            target = cookie_file if os.path.exists(cookie_file) else "cookies.txt"
+            ydl_opts["cookiefile"] = os.path.abspath(target)
+        else:
+            ydl_opts["cookiesfrombrowser"] = ("chrome",)
+
+    @contextlib.contextmanager
+    def _safe_youtube_dl(self, ydl_opts: Dict[str, Any]):
+        """Yields a YoutubeDL instance wrapped with cookie fallback and database lock guardrails."""
+        current_opts = dict(ydl_opts)
+
+        if current_opts.get("cookiefile"):
+            with yt_dlp.YoutubeDL(current_opts) as ydl:
+                yield ydl
+            return
+
+        if current_opts.get("cookiesfrombrowser"):
+            if YouTubeIngestion._browser_checked:
+                if YouTubeIngestion._cached_browser_choice:
+                    current_opts["cookiesfrombrowser"] = YouTubeIngestion._cached_browser_choice
+                else:
+                    current_opts.pop("cookiesfrombrowser", None)
+                with yt_dlp.YoutubeDL(current_opts) as ydl:
+                    yield ydl
+                return
+
+            class _QuietLogger:
+                def debug(self, msg): pass
+                def warning(self, msg): pass
+                def error(self, msg): pass
+
+            browsers = [("chrome",), ("edge",)]
+            working_ydl = None
+
+            for b in browsers:
+                test_opts = dict(current_opts)
+                test_opts["cookiesfrombrowser"] = b
+                test_opts["logger"] = _QuietLogger()
+                try:
+                    candidate = yt_dlp.YoutubeDL(test_opts)
+                    _ = candidate.cookiejar  # Trigger cookie extraction to detect lock or decryption failure
+                    YouTubeIngestion._cached_browser_choice = b
+                    YouTubeIngestion._browser_checked = True
+                    current_opts["cookiesfrombrowser"] = b
+                    working_ydl = yt_dlp.YoutubeDL(current_opts)
+                    break
+                except Exception:
+                    continue
+
+            if working_ydl is not None:
+                with working_ydl as ydl:
+                    yield ydl
+                return
+
+            # Both browsers failed (e.g. database locked by running browser)
+            YouTubeIngestion._cached_browser_choice = None
+            YouTubeIngestion._browser_checked = True
+            project_root = os.path.dirname(os.path.abspath(__file__))
+            cookie_path = os.path.join(project_root, "cookies.txt")
+            print("\n" + "=" * 78)
+            print("[WARNING] Browser cookie database is locked (browser may be open) or inaccessible.")
+            print("To authenticate with YouTube and bypass bot checks:")
+            print("  1. Close your browser (Chrome/Edge), OR")
+            print(f"  2. Export your cookies to: {cookie_path}")
+            print("=" * 78 + "\n")
+
+            current_opts.pop("cookiesfrombrowser", None)
+            with yt_dlp.YoutubeDL(current_opts) as ydl:
+                yield ydl
+            return
+
+        with yt_dlp.YoutubeDL(current_opts) as ydl:
+            yield ydl
+
+    def _get_ydl_options(
+        self, audio_only: bool = False, sections: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "buffersize": 1024 * 64,
+            "hls_prefer_native": True,
+        }
+        if self.ffmpeg_dir:
+            ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
+
+        self._apply_cookies(ydl_opts)
+
+        if sections:
+            ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(float(s.split('-')[0].strip('*')), float(s.split('-')[1])) for s in sections])
+            ydl_opts["force_keyframes_at_cuts"] = True
+
+        if audio_only:
+            # Download audio stream natively in m4a/aac to avoid Windows FFmpeg remux crashes
+            ydl_opts.update({
+                "format": "bestaudio[ext=m4a]/bestaudio/best",
+                "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
+                "fixup": "never",
+            })
+        else:
+            ydl_opts.update({
+                "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
+                "merge_output_format": "mp4",
+            })
+        return ydl_opts
+
+    def get_info(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Extracts complete info dictionary using yt-dlp without downloading."""
+        if self._info_cache is None or force_refresh:
+            ydl_opts = self._get_ydl_options(audio_only=False)
+            try:
+                with self._safe_youtube_dl(ydl_opts) as ydl:
+                    self._info_cache = ydl.extract_info(self.url, download=False)
+            except Exception as e:
+                err_msg = str(e).lower()
+                if "sign in to confirm" in err_msg or "bot" in err_msg:
+                    print("\n" + "=" * 78)
+                    print("[BOT VERIFICATION ERROR] YouTube requires authentication for this video.")
+                    print("To bypass this, please export cookies from your browser into 'cookies.txt'")
+                    print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
+                    print("=" * 78 + "\n")
+                raise
+        return self._info_cache or {}
+
+    def extract_metadata(self) -> Dict[str, Any]:
+        """Extracts essential video metadata: id, title, duration, uploader, webpage_url."""
+        info = self.get_info()
+        return {
+            "id": info.get("id"),
+            "title": info.get("title"),
+            "duration": info.get("duration"),  # Duration in seconds
+            "uploader": info.get("uploader"),
+            "webpage_url": info.get("webpage_url") or self.url,
+        }
+
+    def get_heatmap_peaks(
+        self, top_n: Optional[int] = None, min_intensity: float = 0.0
+    ) -> List[Dict[str, Any]]:
+        """Extracts YouTube's 'Most Replayed' heatmap data and returns sorted peak intervals."""
+        info = self.get_info()
+        heatmap = info.get("heatmap")
+
+        if not heatmap or not isinstance(heatmap, list):
+            return []
+
+        peaks = []
+        for item in heatmap:
+            val = float(item.get("value", 0.0))
+            if val >= min_intensity:
+                peaks.append({
+                    "start_time": round(float(item.get("start_time", 0.0)), 2),
+                    "end_time": round(float(item.get("end_time", 0.0)), 2),
+                    "value": round(val, 4),
+                })
+
+        peaks.sort(key=lambda x: x["value"], reverse=True)
+
+        if top_n is not None and top_n > 0:
+            peaks = peaks[:top_n]
+
+        return peaks
+
+    def download_audio(self) -> str:
+        """Downloads the audio track directly without crashing FFmpeg.
+
+        Returns:
+            str: The local file path of the downloaded audio file.
+        """
+        metadata = self.extract_metadata()
+        video_id = metadata.get("id", "audio")
+
+        # Check if already downloaded
+        for ext in [".m4a", ".mp3", ".webm", ".opus", ".wav"]:
+            candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                return candidate
+
+        ydl_opts = self._get_ydl_options(audio_only=True)
+        try:
+            with self._safe_youtube_dl(ydl_opts) as ydl:
+                ydl.download([self.url])
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "sign in to confirm" in err_msg or "bot" in err_msg:
+                print("\n" + "=" * 78)
+                print("[BOT VERIFICATION ERROR] YouTube requires authentication to download audio.")
+                print("To bypass this, please export cookies from your browser into 'cookies.txt'")
+                print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
+                print("=" * 78 + "\n")
+            raise
+
+        for ext in [".m4a", ".mp3", ".webm", ".opus", ".wav"]:
+            candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                return candidate
+
+        raise FileNotFoundError(
+            f"Audio file was not found in {self.download_dir} for video {video_id}"
+        )
+
+    def download_video_section(
+        self, start_sec: float, end_sec: float, output_filename: Optional[str] = None
+    ) -> str:
+        """Downloads and remuxes a clean, playable timestamp chunk with valid MP4 moov atom."""
+        metadata = self.extract_metadata()
+        video_id = metadata.get("id", "video")
+        duration = max(1.0, float(end_sec) - float(start_sec))
+
+        if not output_filename:
+            output_filename = f"{video_id}_{int(start_sec)}_{int(end_sec)}.mp4"
+
+        target_path = os.path.join(self.download_dir, output_filename)
+        if os.path.exists(target_path) and os.path.getsize(target_path) > 1024:
+            return target_path
+
+        # 1. Fetch direct stream URLs via yt-dlp
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        }
+        self._apply_cookies(ydl_opts)
+        try:
+            with self._safe_youtube_dl(ydl_opts) as ydl:
+                info = ydl.extract_info(self.url, download=False)
+                video_url = info.get("url")
+                # If video and audio streams are separated (DASH)
+                requested_formats = info.get("requested_formats")
+                if requested_formats:
+                    v_url = requested_formats[0].get("url")
+                    a_url = requested_formats[1].get("url")
+                else:
+                    v_url = video_url
+                    a_url = None
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "sign in to confirm" in err_msg or "bot" in err_msg:
+                print("\n" + "=" * 78)
+                print("[BOT VERIFICATION ERROR] YouTube requires authentication to fetch stream URLs.")
+                print("To bypass this, please export cookies from your browser into 'cookies.txt'")
+                print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
+                print("=" * 78 + "\n")
+            raise
+
+        ffmpeg_bin = os.path.join(self.ffmpeg_dir, "ffmpeg.exe") if self.ffmpeg_dir else "ffmpeg"
+
+        # 2. Cut with explicit duration and faststart header
+        if a_url:
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-ss", str(float(start_sec)), "-i", v_url,
+                "-ss", str(float(start_sec)), "-i", a_url,
+                "-t", str(duration),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                target_path,
+            ]
+        else:
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-ss", str(float(start_sec)), "-i", v_url,
+                "-t", str(duration),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                target_path,
+            ]
+
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(target_path) or os.path.getsize(target_path) < 1024:
+            raise RuntimeError(f"FFmpeg slice download failed:\n{res.stderr}")
+
+        return target_path
