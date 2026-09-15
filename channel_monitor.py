@@ -96,7 +96,20 @@ def fetch_channel_feed(channel_id: str) -> List[Dict[str, str]]:
 def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
     """Inspects video metadata via yt-dlp to ensure stream is finished and not currently live."""
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
+        }
+        if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+            ydl_opts["cookiefile"] = os.path.abspath("cookies.txt")
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
             if not info:
                 return False, "Could not extract video metadata"

@@ -40,10 +40,11 @@ class YouTubeIngestion:
     _cached_browser_choice: Optional[Tuple[str, ...]] = None
     _browser_checked: bool = False
 
-    def __init__(self, url: str, download_dir: str = "downloads"):
+    def __init__(self, url: str, download_dir: str = "downloads", cookies_file: Optional[str] = None):
         self.url = url
         self.download_dir = os.path.abspath(download_dir)
         os.makedirs(self.download_dir, exist_ok=True)
+        self.cookies_file = cookies_file
         self._info_cache: Optional[Dict[str, Any]] = None
 
         # Ensure ffmpeg is discovered and on PATH
@@ -51,14 +52,22 @@ class YouTubeIngestion:
         if self.ffmpeg_dir and self.ffmpeg_dir not in os.environ.get("PATH", ""):
             os.environ["PATH"] = self.ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
 
-    @staticmethod
-    def _apply_cookies(ydl_opts: Dict[str, Any]) -> None:
-        """Configures cookies: prefers cookies.txt in project root if present, else Chrome browser."""
-        project_root = os.path.dirname(os.path.abspath(__file__))
-        cookie_file = os.path.join(project_root, "cookies.txt")
-        if os.path.exists(cookie_file) or os.path.exists("cookies.txt"):
-            target = cookie_file if os.path.exists(cookie_file) else "cookies.txt"
-            ydl_opts["cookiefile"] = os.path.abspath(target)
+    @classmethod
+    def _apply_cookies(cls, ydl_opts: Dict[str, Any], custom_cookie_file: Optional[str] = None) -> None:
+        """Configures cookies: checks explicit cookies_file, cookies.txt in root/project if non-empty, else Chrome."""
+        cookie_target = None
+        if custom_cookie_file and os.path.exists(custom_cookie_file) and os.path.getsize(custom_cookie_file) > 0:
+            cookie_target = custom_cookie_file
+        elif os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+            cookie_target = "cookies.txt"
+        else:
+            project_root = os.path.dirname(os.path.abspath(__file__))
+            root_cookie = os.path.join(project_root, "cookies.txt")
+            if os.path.exists(root_cookie) and os.path.getsize(root_cookie) > 0:
+                cookie_target = root_cookie
+
+        if cookie_target:
+            ydl_opts["cookiefile"] = os.path.abspath(cookie_target)
         else:
             ydl_opts["cookiesfrombrowser"] = ("chrome",)
 
@@ -66,6 +75,14 @@ class YouTubeIngestion:
     def _safe_youtube_dl(self, ydl_opts: Dict[str, Any]):
         """Yields a YoutubeDL instance wrapped with cookie fallback and database lock guardrails."""
         current_opts = dict(ydl_opts)
+        current_opts.setdefault("extractor_args", {
+            "youtube": {
+                "player_client": ["android", "ios", "web"],
+                "player_skip": ["webpage", "configs"],
+            }
+        })
+        if "cookiefile" not in current_opts and os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+            current_opts["cookiefile"] = os.path.abspath("cookies.txt")
 
         if current_opts.get("cookiefile"):
             with yt_dlp.YoutubeDL(current_opts) as ydl:
@@ -141,11 +158,17 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
         }
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
 
-        self._apply_cookies(ydl_opts)
+        self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
 
         if sections:
             ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(float(s.split('-')[0].strip('*')), float(s.split('-')[1])) for s in sections])
@@ -280,8 +303,14 @@ class YouTubeIngestion:
             "quiet": True,
             "no_warnings": True,
             "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "ios", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
         }
-        self._apply_cookies(ydl_opts)
+        self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=False)

@@ -2,8 +2,8 @@ name: Daily DrDonut Shorts Pipeline
 
 on:
   schedule:
-    # 12:30 UTC = 18:00 (6:00 PM) IST
-    - cron: '30 12 * * *'
+    # 13:30 UTC = 19:00 (7:00 PM) IST
+    - cron: '30 13 * * *'
   workflow_dispatch: # Allows manual trigger button
 
 jobs:
@@ -18,7 +18,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
           cache: 'pip'
 
       - name: Install System Dependencies (FFmpeg)
@@ -52,6 +52,7 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add processed_videos.txt || true
+          touch processed_videos.txt
+          git add processed_videos.txt
           git commit -m "chore: update processed stream log [skip ci]" || true
           git push origin main || true

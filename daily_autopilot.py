@@ -51,7 +51,7 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"],
+                "player_client": ["android", "ios", "web"],
                 "player_skip": ["webpage", "configs"],
             }
         },
@@ -212,23 +212,19 @@ def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -
 def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
     """Inspects video metadata via yt-dlp to ensure stream is finished and ready."""
     try:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
+        ydl_opts = get_ytdlp_opts({
             "extract_flat": "in_playlist",
             "skip_download": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["ios", "android", "mweb"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
-        }
-        if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10:
-            ydl_opts["cookiefile"] = COOKIE_FILE
+        })
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=False)
+            try:
+                info = ydl.extract_info(video_url, download=False)
+            except Exception as e:
+                # Wrap metadata extraction in defensive try/except block so transient warnings do not abort candidate search
+                print(f"[Autopilot] Warning during metadata extraction for {video_url}: {e}. Proceeding with processing.")
+                return True, "Proceeding with caution"
+
             if not info:
                 return False, "Could not extract video metadata"
 
@@ -243,8 +239,7 @@ def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
 
             return True, "Ready"
     except Exception as e:
-        # If metadata extraction still triggers a bot error, allow it to proceed to download
-        # rather than aborting all candidate videos:
+        # If readiness check triggers an unexpected error, allow it to proceed rather than aborting all candidates
         print(f"[Autopilot] Warning during readiness check: {e}. Attempting processing anyway.")
         return True, "Proceeding with caution"
 
@@ -396,9 +391,12 @@ def run_daily_autopilot(
         try:
             from publisher import YouTubePublisher
 
+            client_secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
+            token_file = "token.json" if os.path.exists("token.json") else "token.pickle"
+
             publisher = YouTubePublisher(
-                client_secrets_file="client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json",
-                token_file="token.json" if os.path.exists("token.json") else "token.pickle",
+                client_secrets_file=client_secrets_file,
+                token_file=token_file,
             )
 
             total_to_upload = len(rendered_items)

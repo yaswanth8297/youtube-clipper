@@ -2,12 +2,9 @@ import argparse
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8")
+import yt_dlp
 from faster_whisper import WhisperModel
 from ingestion import YouTubeIngestion, find_ffmpeg_dir
 from audio_detector import detect_audio_peaks
@@ -16,7 +13,32 @@ from subtitle_generator import generate_ass_subtitles
 from video_formatter import detect_webcam_region, format_vertical_video
 from llm_curator import evaluate_and_refine_candidates, get_gemini_api_key
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 COOKIE_FILE = "cookies.txt"
+
+
+def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Generates hardened yt-dlp options configured to bypass YouTube datacenter bot-checks."""
+    opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "web"],
+                "player_skip": ["webpage", "configs"],
+            }
+        },
+    }
+    if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
+        opts["cookiefile"] = os.path.abspath(COOKIE_FILE)
+    if extra_opts:
+        opts.update(extra_opts)
+    return opts
 
 
 def get_configured_ingestion(url: str, download_dir: str = "downloads") -> YouTubeIngestion:
@@ -589,11 +611,11 @@ def run_pipeline(
         print("=" * 80)
         try:
             from publisher import YouTubePublisher, build_short_description
-            secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
+            client_secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
             token_file = "token.json" if os.path.exists("token.json") else "token.pickle"
 
             publisher = YouTubePublisher(
-                client_secrets_file=secrets_file,
+                client_secrets_file=client_secrets_file,
                 token_file=token_file,
             )
             creator_name = metadata.get("uploader") or "DrDonut"
