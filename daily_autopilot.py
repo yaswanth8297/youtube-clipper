@@ -212,7 +212,21 @@ def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -
 def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
     """Inspects video metadata via yt-dlp to ensure stream is finished and ready."""
     try:
-        ydl_opts = get_ytdlp_opts()
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["ios", "android", "mweb"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
+        }
+        if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10:
+            ydl_opts["cookiefile"] = COOKIE_FILE
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
             if not info:
@@ -229,7 +243,10 @@ def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
 
             return True, "Ready"
     except Exception as e:
-        return False, f"yt-dlp verification error: {e}"
+        # If metadata extraction still triggers a bot error, allow it to proceed to download
+        # rather than aborting all candidate videos:
+        print(f"[Autopilot] Warning during readiness check: {e}. Attempting processing anyway.")
+        return True, "Proceeding with caution"
 
 
 # ==============================================================================
