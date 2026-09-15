@@ -7,8 +7,8 @@ Automated hands-free production scheduler that:
   4. Curates top 5 viral moments ranked by viral score with Gemini 1.5 Flash.
   5. Renders 5 vertical 9:16 shorts via video_formatter.py.
   6. Publishes each clip directly as "public" with dynamic Gemini metadata and 120s anti-spam cooldown.
-  7. Clears intermediate files from downloads/ and output/ to conserve VM storage.
-  8. Supports both one-off runs (--check-now) and continuous daily scheduling via APScheduler (default: 18:00).
+  7. Clears intermediate files from downloads/ and output/ to conserve storage.
+  8. Supports both one-off runs (--check-now) and continuous daily scheduling via APScheduler.
 """
 
 import argparse
@@ -30,17 +30,39 @@ import yt_dlp  # type: ignore
 
 from test_pipeline import cleanup_downloads_dir, run_pipeline
 
-# Primary DrDonut channel ID and handle
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
 DEFAULT_HANDLE = "@DrDonut"
 PROCESSED_FILE = "processed_videos.txt"
 LEGACY_JSON_FILE = "processed_videos.json"
+COOKIE_FILE = "cookies.txt"
 
 XML_NAMESPACES = {
     "atom": "http://www.w3.org/2005/Atom",
     "yt": "http://www.youtube.com/xml/schemas/2015",
 }
+
+
+def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Generates hardened yt-dlp options configured to bypass YouTube datacenter bot-checks."""
+    opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"],
+                "player_skip": ["webpage", "configs"],
+            }
+        },
+    }
+
+    if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
+        opts["cookiefile"] = COOKIE_FILE
+
+    if extra_opts:
+        opts.update(extra_opts)
+    return opts
 
 
 # ==============================================================================
@@ -54,7 +76,6 @@ def load_processed_ids(
     """Loads recorded processed video IDs from local text log and legacy JSON."""
     processed = set()
 
-    # Read from primary processed_videos.txt
     if os.path.exists(txt_file):
         try:
             with open(txt_file, "r", encoding="utf-8") as f:
@@ -62,14 +83,12 @@ def load_processed_ids(
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    # Format: VIDEO_ID or VIDEO_ID # optional timestamp/comment
                     vid_id = line.split("#")[0].strip()
                     if vid_id:
                         processed.add(vid_id)
         except Exception as e:
             print(f"[Autopilot] Warning: Error reading {txt_file}: {e}")
 
-    # Fallback to legacy JSON state if present
     if os.path.exists(json_file):
         try:
             import json
@@ -103,7 +122,6 @@ def record_processed_id(
     except Exception as e:
         print(f"[Autopilot] Error writing to {txt_file}: {e}")
 
-    # Keep legacy JSON in sync
     try:
         import json
         state = {
@@ -125,7 +143,10 @@ def fetch_channel_feed(channel_id: str) -> List[Dict[str, str]]:
     """Fetches public YouTube channel RSS feed with zero API quota consumption."""
     feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     try:
-        resp = requests.get(feed_url, timeout=15)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(feed_url, headers=headers, timeout=15)
         if resp.status_code == 404 and channel_id != FALLBACK_CHANNEL_ID:
             print(f"[Autopilot] Channel ID {channel_id} returned 404, attempting fallback {FALLBACK_CHANNEL_ID}...")
             return fetch_channel_feed(FALLBACK_CHANNEL_ID)
@@ -162,12 +183,10 @@ def fetch_channel_feed(channel_id: str) -> List[Dict[str, str]]:
 def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -> List[Dict[str, str]]:
     """Polls recent videos via yt-dlp flat metadata extraction (zero YouTube Data API quota)."""
     try:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
+        ydl_opts = get_ytdlp_opts({
             "extract_flat": True,
             "playlist_items": f"1-{max_items}",
-        }
+        })
         url = f"https://www.youtube.com/{handle}/videos"
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -193,7 +212,8 @@ def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -
 def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
     """Inspects video metadata via yt-dlp to ensure stream is finished and ready."""
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        ydl_opts = get_ytdlp_opts()
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
             if not info:
                 return False, "Could not extract video metadata"
@@ -221,11 +241,10 @@ def cleanup_storage(
     output_dir: str = "output",
     keep_output: bool = False,
 ) -> None:
-    """Clears intermediate files from downloads/ and output/ to conserve VM storage."""
+    """Clears intermediate files from downloads/ and output/ to conserve runner storage."""
     print("\n[Storage Cleanup] Scrubbing temporary files to preserve disk space...")
     cleaned_bytes = 0
 
-    # 1. Clean downloads/
     if os.path.exists(downloads_dir):
         for name in os.listdir(downloads_dir):
             p = os.path.join(downloads_dir, name)
@@ -239,7 +258,6 @@ def cleanup_storage(
             except Exception as e:
                 print(f"[Storage Cleanup] Warning: Could not remove {p}: {e}")
 
-    # 2. Clean output/ if requested
     if not keep_output and os.path.exists(output_dir):
         for name in os.listdir(output_dir):
             p = os.path.join(output_dir, name)
@@ -276,26 +294,7 @@ def run_daily_autopilot(
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-1.5-flash",
 ) -> Dict[str, Any]:
-    """Executes the daily automated highlight clipping and publishing pipeline.
-
-    Args:
-        youtube_url: Optional direct video URL. If omitted, checks latest channel uploads.
-        channel_id: Channel ID to monitor via RSS feed if youtube_url is not provided.
-        max_shorts: Maximum number of shorts to curate and publish (default: 5).
-        upload_cooldown: Seconds to wait between uploads (default: 120).
-        layout: Framing layout ('split' or 'blur', default: 'split').
-        privacy: YouTube privacy status ('public', 'private', 'unlisted', default: 'public').
-        publish: Whether to upload to YouTube (default: True).
-        state_file: Path to processed_videos.txt.
-        downloads_dir: Temporary downloads directory for cleanup.
-        output_dir: Rendered output directory for cleanup.
-        keep_output: Whether to preserve rendered shorts in output_dir post-publish.
-        gemini_api_key: Optional Gemini API key override.
-        gemini_model: Gemini model identifier (default: 'gemini-1.5-flash').
-
-    Returns:
-        Summary dictionary with processed videos, published shorts, and status.
-    """
+    """Executes the daily automated highlight clipping and publishing pipeline."""
     processed_ids = load_processed_ids(txt_file=state_file)
 
     target_url = youtube_url
@@ -309,7 +308,6 @@ def run_daily_autopilot(
             print(f"[Autopilot] Trying fallback channel ID: {FALLBACK_CHANNEL_ID}...")
             feed_entries = fetch_channel_feed(FALLBACK_CHANNEL_ID)
 
-        # If RSS feed returned nothing, try yt-dlp flat metadata extraction on @DrDonut
         if not feed_entries:
             print(f"[Autopilot] Querying recent uploads via yt-dlp handle {DEFAULT_HANDLE}...")
             feed_entries = fetch_channel_via_ytdlp(DEFAULT_HANDLE)
@@ -349,7 +347,6 @@ def run_daily_autopilot(
     print(f"  * State File         : {os.path.abspath(state_file)}")
     print("=" * 80 + "\n")
 
-    # Step 1: Run highlight pipeline (ingestion, whisper, Gemini 1.5 Flash ranking, 9:16 vertical rendering)
     pipeline_result = run_pipeline(
         youtube_url=target_url,
         max_shorts=max_shorts,
@@ -357,14 +354,13 @@ def run_daily_autopilot(
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
         render_shorts=True,
-        publish=False,  # Managed in autopilot with cooldown pacing and storage scrubbing
+        publish=False,
         privacy_status=privacy,
         keep_temp=False,
     )
 
     rendered_items = pipeline_result.get("rendered_items")
     if not rendered_items:
-        # Fallback mapping if rendered_shorts list of strings returned
         rendered_paths = pipeline_result.get("rendered_shorts", [])
         candidates = pipeline_result.get("curated_candidates", [])
         rendered_items = []
@@ -378,15 +374,14 @@ def run_daily_autopilot(
 
     print(f"\n[Autopilot] {len(rendered_items)} Short(s) rendered successfully. Beginning publishing sequence...")
 
-    # Step 2: Upload shorts with dynamic Gemini metadata and upload cooldown pacing
     published_shorts = []
     if publish:
         try:
             from publisher import YouTubePublisher
 
             publisher = YouTubePublisher(
-                client_secrets_file="client_secret.json",
-                token_file="token.pickle",
+                client_secrets_file="client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json",
+                token_file="token.json" if os.path.exists("token.json") else "token.pickle",
             )
 
             total_to_upload = len(rendered_items)
@@ -395,7 +390,7 @@ def run_daily_autopilot(
                 clip_data = item.get("clip", {})
 
                 meta = clip_data.get("metadata") or {
-                    "title": clip_data.get("title", f"DrDonut Highlight #{idx} 💀"),
+                    "title": clip_data.get("title", f"DrDonut Highlight #{idx} 🔥"),
                     "description": clip_data.get("description", "DrDonut with a crazy stream play! Subscribe for daily clips! 🚀"),
                     "tags": clip_data.get("tags") or ["DrDonut", "Minecraft", "LifestealSMP", "Shorts"],
                     "hashtags": clip_data.get("hashtags") or "#DrDonut #Minecraft #Shorts",
@@ -405,7 +400,7 @@ def run_daily_autopilot(
                 pub_result = publisher.upload_short(
                     video_path=path,
                     metadata=meta,
-                    category_id="20",  # Gaming category
+                    category_id="20",
                     privacy_status=privacy,
                     cooldown_seconds=upload_cooldown if idx > 1 else 0,
                 )
@@ -414,11 +409,9 @@ def run_daily_autopilot(
         except Exception as e:
             print(f"[Autopilot] Error during publishing sequence: {e}")
 
-    # Step 3: Record processed video ID in processed_videos.txt
     if target_vid_id:
         record_processed_id(target_vid_id, target_title or "", txt_file=state_file)
 
-    # Step 4: Clear intermediate files from downloads/ and output/ to conserve storage
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
 
     print("\n" + "=" * 80)
@@ -518,7 +511,6 @@ def main():
     )
     args = parser.parse_args()
 
-    # If --check-now or --url is requested, run immediately as a one-off execution
     if args.check_now or args.url:
         print("[Autopilot] Executing one-off check now...")
         run_daily_autopilot(
@@ -535,7 +527,6 @@ def main():
         )
         return
 
-    # Continuous Daily Polling via APScheduler
     try:
         from apscheduler.schedulers.blocking import BlockingScheduler
         from apscheduler.triggers.cron import CronTrigger
@@ -544,7 +535,6 @@ def main():
         print("Please run: pip install apscheduler (or run with --check-now for one-off execution)")
         sys.exit(1)
 
-    # Parse HH:MM schedule
     try:
         parts = args.schedule_time.strip().split(":")
         sched_hour = int(parts[0])
