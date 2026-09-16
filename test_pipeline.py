@@ -2,7 +2,7 @@ import argparse
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+import typing
 
 import yt_dlp
 from faster_whisper import WhisperModel
