@@ -2,7 +2,7 @@ import argparse
 import os
 import subprocess
 import sys
-import typing
+from typing import Any, Dict, List, Optional
 
 import yt_dlp
 from faster_whisper import WhisperModel
@@ -725,4 +725,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()'n#Pipeline validated
+    main()
