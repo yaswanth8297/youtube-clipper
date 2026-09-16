@@ -190,6 +190,8 @@ def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -
         url = f"https://www.youtube.com/{handle}/videos"
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
+            if not info:
+                return []
             entries = []
             for item in (info.get("entries") or []):
                 if not item:

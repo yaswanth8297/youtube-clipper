@@ -2,7 +2,7 @@ import argparse
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional
 
 import yt_dlp
 from faster_whisper import WhisperModel
@@ -53,7 +53,7 @@ def format_timestamp(seconds: float) -> str:
     hours = total_seconds // 3600
     minutes = (total_seconds % 3600) // 60
     secs = total_seconds % 60
-    millis = int(round((seconds - total_seconds) * 100))
+    millis = round((seconds - total_seconds) * 100)
     if hours > 0:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:02d}"
     return f"{minutes:02d}:{secs:02d}.{millis:02d}"

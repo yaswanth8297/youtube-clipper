@@ -36,6 +36,7 @@ import os
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple, Union
 import cv2
+import cv2.data
 import numpy as np
 
 from ingestion import find_ffmpeg_dir
@@ -104,10 +105,10 @@ class WebcamInfo:
         is_fullscreen_facecam: bool = False,
         details: str = "",
     ):
-        self.has_webcam = bool(has_webcam)
+        self.has_webcam = has_webcam
         self.corner = corner  # "top-left", "top-right", "fullscreen", or None
         self.crop_filter = crop_filter
-        self.is_fullscreen_facecam = bool(is_fullscreen_facecam)
+        self.is_fullscreen_facecam = is_fullscreen_facecam
         self.details = details
 
     def __bool__(self) -> bool:

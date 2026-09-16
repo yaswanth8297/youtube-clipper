@@ -314,6 +314,8 @@ class YouTubeIngestion:
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=False)
+                if not info:
+                    raise RuntimeError(f"Failed to extract video info for {self.url}")
                 video_url = info.get("url")
                 # If video and audio streams are separated (DASH)
                 requested_formats = info.get("requested_formats")

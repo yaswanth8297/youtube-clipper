@@ -1,7 +1,7 @@
 import os
 import pickle
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
@@ -61,6 +61,7 @@ class YouTubePublisher:
     """Handles OAuth 2.0 authentication and automated YouTube Shorts publishing."""
 
     _last_upload_time: float = 0.0
+    youtube: Any
 
     def __init__(
         self,
@@ -198,7 +199,7 @@ class YouTubePublisher:
             final_desc = f"{final_desc}\n\n#Shorts"
 
         raw_tags = tags or ["DrDonut", "Minecraft", "LifestealSMP", "MinecraftPVP", "Shorts"]
-        final_tags = [str(t).strip().lstrip("#") for t in raw_tags if str(t).strip()]
+        final_tags = [t.strip().lstrip("#") for t in raw_tags if t.strip()]
         if "Shorts" not in final_tags:
             final_tags.append("Shorts")
 
@@ -207,7 +208,7 @@ class YouTubePublisher:
                 "title": final_title,
                 "description": final_desc,
                 "tags": final_tags,
-                "categoryId": str(category_id),
+                "categoryId": category_id,
             },
             "status": {
                 "privacyStatus": privacy_status.lower(),
@@ -243,7 +244,7 @@ class YouTubePublisher:
             mimetype="video/mp4",
         )
 
-        request = self.youtube.videos().insert(
+        request = cast(Any, self.youtube).videos().insert(
             part="snippet,status",
             body=body,
             media_body=media,

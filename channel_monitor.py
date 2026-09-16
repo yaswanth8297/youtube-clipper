@@ -96,7 +96,7 @@ def fetch_channel_feed(channel_id: str) -> List[Dict[str, str]]:
 def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
     """Inspects video metadata via yt-dlp to ensure stream is finished and not currently live."""
     try:
-        ydl_opts = {
+        ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "extractor_args": {

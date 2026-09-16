@@ -9,7 +9,7 @@ def format_ass_timestamp(seconds: float) -> str:
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = int(seconds % 60)
-    centis = int(round((seconds - int(seconds)) * 100))
+    centis = round((seconds - int(seconds)) * 100)
     if centis >= 100:
         secs += 1
         centis = 0
