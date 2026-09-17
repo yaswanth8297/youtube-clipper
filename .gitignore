@@ -29,7 +29,6 @@ models/
 *.log
 autopilot.log
 processed_videos.json
-processed_videos.txt
 
 # Virtual Environment & Python cache
 .venv/
