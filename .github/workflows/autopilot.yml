@@ -3,7 +3,7 @@ name: Daily DrDonut Shorts Pipeline
 on:
   schedule:
     # 13:30 UTC = 19:00 (7:00 PM) IST
-    - cron: '30 13 * * *'
+    - cron: '00 13 * * *'
   workflow_dispatch:
 
 jobs:
