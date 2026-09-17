@@ -183,7 +183,7 @@ class YouTubeIngestion:
             })
         else:
             ydl_opts.update({
-                "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "format": "bv*[height<=1080]+ba/b",
                 "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
                 "merge_output_format": "mp4",
             })
