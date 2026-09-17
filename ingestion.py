@@ -307,13 +307,7 @@ class YouTubeIngestion:
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
+            "format": "bv*[height<=1080]+ba/b",
         }
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
         try:
