@@ -190,22 +190,27 @@ class YouTubeIngestion:
         return ydl_opts
 
     def get_info(self, force_refresh: bool = False) -> Dict[str, Any]:
-        """Extracts complete info dictionary using yt-dlp without downloading."""
-        if self._info_cache is None or force_refresh:
-            ydl_opts = self._get_ydl_options(audio_only=False)
-            try:
-                with self._safe_youtube_dl(ydl_opts) as ydl:
-                    self._info_cache = ydl.extract_info(self.url, download=False)
-            except Exception as e:
-                err_msg = str(e).lower()
-                if "sign in to confirm" in err_msg or "bot" in err_msg:
-                    print("\n" + "=" * 78)
-                    print("[BOT VERIFICATION ERROR] YouTube requires authentication for this video.")
-                    print("To bypass this, please export cookies from your browser into 'cookies.txt'")
-                    print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
-                    print("=" * 78 + "\n")
-                raise
-        return self._info_cache or {}
+    """Extracts complete info dictionary using yt-dlp without downloading."""
+    if self._info_cache is None or force_refresh:
+        ydl_opts = self._get_ydl_options(audio_only=False)
+
+        # Metadata extraction does not need a format selector.
+        # Let yt-dlp determine the available formats itself.
+        ydl_opts.pop("format", None)
+
+        try:
+            with self._safe_youtube_dl(ydl_opts) as ydl:
+                self._info_cache = ydl.extract_info(self.url, download=False)
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "sign in to confirm" in err_msg or "bot" in err_msg:
+                print("\n" + "=" * 78)
+                print("[BOT VERIFICATION ERROR] YouTube requires authentication for this video.")
+                print("Please provide a fresh cookies.txt file.")
+                print("=" * 78 + "\n")
+            raise
+
+    return self._info_cache or {}
 
     def extract_metadata(self) -> Dict[str, Any]:
         """Extracts essential video metadata: id, title, duration, uploader, webpage_url."""
