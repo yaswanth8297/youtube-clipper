@@ -32,7 +32,7 @@ from test_pipeline import cleanup_downloads_dir, run_pipeline
 
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
-DEFAULT_HANDLE = "@DrDonut"
+DEFAULT_HANDLE = "@DrDonutt"
 PROCESSED_FILE = "processed_videos.txt"
 LEGACY_JSON_FILE = "processed_videos.json"
 COOKIE_FILE = "cookies.txt"
@@ -180,39 +180,102 @@ def fetch_channel_feed(channel_id: str) -> List[Dict[str, str]]:
         return []
 
 
-def fetch_channel_via_ytdlp(handle: str = DEFAULT_HANDLE, max_items: int = 10) -> List[Dict[str, str]]:
-    """Polls recent videos via yt-dlp flat metadata extraction (zero YouTube Data API quota)."""
-    try:
-        ydl_opts = get_ytdlp_opts({
-            "extract_flat": True,
-            "playlist_items": f"1-{max_items}",
-        })
-        url = f"https://www.youtube.com/{handle}/videos"
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return []
-            entries = []
-            for item in (info.get("entries") or []):
-                if not item:
-                    continue
-                vid_id = item.get("id")
-                raw_title = item.get("title") or f"DrDonut Video ({vid_id})"
-                clean_title = "".join(c for c in raw_title if c.isprintable()).strip()
-                entries.append({
-                    "video_id": vid_id,
-                    "title": clean_title,
-                    "published": item.get("upload_date", ""),
-                    "url": f"https://www.youtube.com/watch?v={vid_id}",
-                })
-            return entries
-    except Exception as e:
-        print(f"[Autopilot] Warning: yt-dlp extraction for {handle} failed: {e}")
-        return []
+def _build_channel_tab_url(handle_or_id: str, tab: str = "streams") -> str:
+    """Constructs clean YouTube tab URL from handle, channel ID, or full channel URL."""
+    clean = handle_or_id.strip()
+    if clean.startswith("http://") or clean.startswith("https://"):
+        clean = clean[:-1] if clean.endswith("/") else clean
+        return f"{clean}/{tab}"
+    if clean.startswith("UC") and len(clean) == 24:
+        return f"https://www.youtube.com/channel/{clean}/{tab}"
+    handle_tag = clean if clean.startswith("@") else f"@{clean}"
+    return f"https://www.youtube.com/{handle_tag}/{tab}"
 
 
-def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
-    """Inspects video metadata via yt-dlp to ensure stream is finished and ready."""
+def fetch_channel_via_ytdlp(
+    handle: str = DEFAULT_HANDLE,
+    tab: str = "streams",
+    max_items: int = 10,
+    fallback_to_videos: bool = True,
+) -> List[Dict[str, str]]:
+    """Polls recent videos or streams via yt-dlp flat metadata extraction (zero YouTube Data API quota).
+
+    Inspects https://www.youtube.com/{handle}/streams first. If no entries are found or
+    the tab does not exist, falls back to https://www.youtube.com/{handle}/videos.
+    """
+    ydl_opts = get_ytdlp_opts({
+        "extract_flat": True,
+        "playlist_items": f"1-{max_items}",
+    })
+
+    def _extract(url: str) -> List[Dict[str, str]]:
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    return []
+                entries = []
+                for item in (info.get("entries") or []):
+                    if not item:
+                        continue
+                    vid_id = item.get("id")
+                    if not vid_id:
+                        continue
+                    raw_title = item.get("title") or f"DrDonut Video ({vid_id})"
+                    clean_title = "".join(c for c in raw_title if c.isprintable()).strip()
+                    entries.append({
+                        "video_id": vid_id,
+                        "title": clean_title,
+                        "published": item.get("upload_date", ""),
+                        "url": f"https://www.youtube.com/watch?v={vid_id}",
+                    })
+                return entries
+        except Exception as e:
+            print(f"[Autopilot] Warning: yt-dlp extraction for {url} failed: {e}")
+            return []
+
+    target_url = _build_channel_tab_url(handle, tab)
+    entries = _extract(target_url)
+
+    # If handle @DrDonut has no streams tab, attempt @DrDonutt and channel ID
+    if not entries and tab == "streams":
+        if "@drdonut" in target_url.lower() and "@drdonutt" not in target_url.lower():
+            alt_url = target_url.lower().replace("@drdonut", "@drdonutt")
+            entries = _extract(alt_url)
+        if not entries and DEFAULT_CHANNEL_ID:
+            chan_url = f"https://www.youtube.com/channel/{DEFAULT_CHANNEL_ID}/streams"
+            entries = _extract(chan_url)
+
+    # Fallback to /videos if /streams returned no entries
+    if not entries and tab == "streams" and fallback_to_videos:
+        print(f"[Autopilot] No entries found on /streams for {handle}. Falling back to /videos...")
+        videos_url = _build_channel_tab_url(handle, "videos")
+        entries = _extract(videos_url)
+        if not entries and "@drdonut" in videos_url.lower() and "@drdonutt" not in videos_url.lower():
+            entries = _extract(videos_url.lower().replace("@drdonut", "@drdonutt"))
+
+    return entries
+
+
+def fetch_channel_streams_via_ytdlp(
+    handle: str = DEFAULT_HANDLE,
+    max_items: int = 10,
+    fallback_to_videos: bool = True,
+) -> List[Dict[str, str]]:
+    """Polls recent live streams / past broadcasts from the /streams tab with fallback to /videos."""
+    return fetch_channel_via_ytdlp(
+        handle=handle,
+        tab="streams",
+        max_items=max_items,
+        fallback_to_videos=fallback_to_videos,
+    )
+
+
+def is_video_ready_for_clipping(
+    video_url: str,
+    min_duration: int = 1800,
+) -> Tuple[bool, str]:
+    """Inspects video metadata via yt-dlp to ensure stream is finished and meets duration criteria."""
     try:
         ydl_opts = get_ytdlp_opts({
             "extract_flat": "in_playlist",
@@ -223,27 +286,29 @@ def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
             try:
                 info = ydl.extract_info(video_url, download=False)
             except Exception as e:
-                # Wrap metadata extraction in defensive try/except block so transient warnings do not abort candidate search
-                print(f"[Autopilot] Warning during metadata extraction for {video_url}: {e}. Proceeding with processing.")
-                return True, "Proceeding with caution"
+                print(f"[Autopilot] Warning during metadata extraction for {video_url}: {e}")
+                return False, f"Could not extract video metadata: {e}"
 
             if not info:
                 return False, "Could not extract video metadata"
 
-            is_live = info.get("is_live", False)
-            live_status = info.get("live_status", "")
+            is_live = bool(info.get("is_live", False))
+            live_status = str(info.get("live_status") or "")
             if is_live or live_status == "is_live":
-                return False, "Video is currently live broadcasting; waiting for stream to finish"
+                return False, "Video is currently live; waiting for stream broadcast to finish"
 
-            duration = info.get("duration", 0)
-            if duration and duration < 60:
-                return False, f"Video duration ({duration}s) too short for highlight extraction"
+            duration = info.get("duration")
+            dur_seconds = float(duration) if duration is not None else 0.0
+            if dur_seconds < min_duration:
+                thresh_desc = "30-minute" if min_duration == 1800 else f"{int(min_duration / 60)}-minute"
+                dur_display = int(dur_seconds) if dur_seconds.is_integer() else dur_seconds
+                return False, f"Video duration ({dur_display}s / {dur_seconds/60:.1f}m) is less than the {thresh_desc} threshold"
 
+            # Accept completed streams where live_status == "was_live" or standard videos with duration >= min_duration
             return True, "Ready"
     except Exception as e:
-        # If readiness check triggers an unexpected error, allow it to proceed rather than aborting all candidates
-        print(f"[Autopilot] Warning during readiness check: {e}. Attempting processing anyway.")
-        return True, "Proceeding with caution"
+        print(f"[Autopilot] Warning during readiness check: {e}")
+        return False, f"Readiness check failed: {e}"
 
 
 # ==============================================================================
@@ -296,6 +361,9 @@ def cleanup_storage(
 def run_daily_autopilot(
     youtube_url: Optional[str] = None,
     channel_id: str = DEFAULT_CHANNEL_ID,
+    handle: str = DEFAULT_HANDLE,
+    min_duration: int = 1800,
+    streams_only: bool = True,
     max_shorts: int = 5,
     upload_cooldown: int = 120,
     layout: str = "split",
@@ -315,38 +383,54 @@ def run_daily_autopilot(
     target_vid_id = None
     target_title = None
 
+    if target_url:
+        ready, reason = is_video_ready_for_clipping(target_url, min_duration=min_duration)
+        if not ready:
+            print(f"[Autopilot] Target video {target_url} not eligible: {reason}")
+            return {"status": "not_ready", "reason": reason, "published_shorts": []}
+
     if not target_url:
-        print(f"[Autopilot] Querying public RSS feed for channel: {channel_id}...")
-        feed_entries = fetch_channel_feed(channel_id)
-        if not feed_entries and channel_id != FALLBACK_CHANNEL_ID:
-            print(f"[Autopilot] Trying fallback channel ID: {FALLBACK_CHANNEL_ID}...")
-            feed_entries = fetch_channel_feed(FALLBACK_CHANNEL_ID)
+        feed_entries: List[Dict[str, str]] = []
+        if streams_only:
+            print(f"[Autopilot] Prioritizing dedicated streams tab: https://www.youtube.com/{handle}/streams...")
+            feed_entries = fetch_channel_streams_via_ytdlp(handle, max_items=10)
+            if not feed_entries:
+                print(f"[Autopilot] No entries found on /streams for {handle}. Falling back to /videos...")
+                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=10)
+        else:
+            print(f"[Autopilot] Querying public RSS feed for channel: {channel_id}...")
+            feed_entries = fetch_channel_feed(channel_id)
+            if not feed_entries and channel_id != FALLBACK_CHANNEL_ID:
+                print(f"[Autopilot] Trying fallback channel ID: {FALLBACK_CHANNEL_ID}...")
+                feed_entries = fetch_channel_feed(FALLBACK_CHANNEL_ID)
+
+            if not feed_entries:
+                print(f"[Autopilot] Querying recent uploads via yt-dlp handle {handle}...")
+                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=10)
 
         if not feed_entries:
-            print(f"[Autopilot] Querying recent uploads via yt-dlp handle {DEFAULT_HANDLE}...")
-            feed_entries = fetch_channel_via_ytdlp(DEFAULT_HANDLE)
-
-        if not feed_entries:
-            print("[Autopilot] No feed entries found. Exiting.")
+            print("[Autopilot] No candidate videos or streams found. Exiting.")
             return {"status": "no_entries", "published_shorts": []}
 
         for entry in feed_entries:
             vid_id = entry["video_id"]
             if vid_id in processed_ids:
+                print(f"[Autopilot] Skipping already-processed item: {vid_id} ('{entry['title']}')")
                 continue
 
-            ready, reason = is_video_ready_for_clipping(entry["url"])
+            ready, reason = is_video_ready_for_clipping(entry["url"], min_duration=min_duration)
             if not ready:
-                print(f"[Autopilot] Video {vid_id} ('{entry['title']}') not ready: {reason}")
+                print(f"[Autopilot] Candidate {vid_id} ('{entry['title']}') not ready: {reason}")
                 continue
 
             target_url = entry["url"]
             target_vid_id = vid_id
             target_title = entry["title"]
+            print(f"[Autopilot] Selected candidate for processing: {vid_id} ('{target_title}') - {reason}")
             break
 
     if not target_url:
-        print("[Autopilot] All recent videos have already been processed. Nothing to do.")
+        print("[Autopilot] All candidate videos/streams have already been processed or did not meet criteria. Nothing to do.")
         return {"status": "all_processed", "published_shorts": []}
 
     print("\n" + "=" * 80)
@@ -355,6 +439,8 @@ def run_daily_autopilot(
     print(f"  * Target Video/Stream: {target_url}")
     print(f"  * Video Title        : {target_title or 'Manual URL'}")
     print(f"  * Curated Shorts Goal: {max_shorts}")
+    print(f"  * Min Video Duration : {min_duration}s ({min_duration/60:.1f}m)")
+    print(f"  * Discovery Mode     : {'/streams tab prioritized' if streams_only else 'RSS / standard uploads'}")
     print(f"  * Framing Layout     : {layout.upper()}")
     print(f"  * YouTube Upload     : {'ENABLED (' + privacy.upper() + ')' if publish else 'DISABLED'}")
     print(f"  * Upload Cooldown    : {upload_cooldown}s between uploads")
@@ -478,6 +564,24 @@ def main():
         help=f"YouTube channel ID to monitor (default: {DEFAULT_CHANNEL_ID})",
     )
     parser.add_argument(
+        "--handle",
+        type=str,
+        default=DEFAULT_HANDLE,
+        help=f"YouTube channel handle or identifier for yt-dlp discovery (default: {DEFAULT_HANDLE})",
+    )
+    parser.add_argument(
+        "--min-duration",
+        type=int,
+        default=1800,  # 30 minutes in seconds
+        help="Minimum video duration in seconds required to process (default: 1800)",
+    )
+    parser.add_argument(
+        "--streams-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Toggle whether the bot strictly polls /streams before /videos (default: True)",
+    )
+    parser.add_argument(
         "--max-shorts",
         type=int,
         default=5,
@@ -533,6 +637,9 @@ def main():
         run_daily_autopilot(
             youtube_url=args.url,
             channel_id=args.channel_id,
+            handle=args.handle,
+            min_duration=args.min_duration,
+            streams_only=args.streams_only,
             max_shorts=args.max_shorts,
             upload_cooldown=args.cooldown,
             layout=args.layout,
@@ -569,6 +676,9 @@ def main():
         kwargs={
             "youtube_url": None,
             "channel_id": args.channel_id,
+            "handle": args.handle,
+            "min_duration": args.min_duration,
+            "streams_only": args.streams_only,
             "max_shorts": args.max_shorts,
             "upload_cooldown": args.cooldown,
             "layout": args.layout,
@@ -585,6 +695,9 @@ def main():
     print("=" * 80)
     print(f"  * Daily Schedule  : {sched_hour:02d}:{sched_minute:02d} (every day)")
     print(f"  * Channel ID      : {args.channel_id}")
+    print(f"  * Handle          : {args.handle}")
+    print(f"  * Min Duration    : {args.min_duration}s ({args.min_duration/60:.1f}m)")
+    print(f"  * Streams First   : {args.streams_only}")
     print(f"  * Shorts Per Day  : {args.max_shorts}")
     print(f"  * YouTube Privacy : {args.privacy.upper()}")
     print(f"  * Log File        : {os.path.abspath(args.state_file)}")
