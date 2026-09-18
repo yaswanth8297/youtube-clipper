@@ -2,7 +2,7 @@ name: Daily DrDonut Shorts Pipeline
 
 on:
   schedule:
-    - cron: '20 15 * * *'
+    - cron: '05 13 * * *'
   workflow_dispatch:
 
 jobs:
