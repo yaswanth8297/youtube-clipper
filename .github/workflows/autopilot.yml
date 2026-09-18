@@ -2,7 +2,7 @@ name: Daily DrDonut Shorts Pipeline
 
 on:
   schedule:
-    - cron: '05 13 * * *'
+    - cron: '20 15 * * *'
   workflow_dispatch:
 
 jobs:
@@ -52,6 +52,13 @@ jobs:
 
       - name: Run Daily Autopilot Pipeline
         run: |
+          echo "=== Python version ==="
+          python --version
+          
+          echo "=== Testing imports ==="
+          python -u -c "import daily_autopilot; print('daily_autopilot import: OK')"
+          
+          echo "=== Starting pipeline ==="
           python daily_autopilot.py --check-now
 
       - name: Commit Processed Stream Logs
