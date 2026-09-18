@@ -153,6 +153,9 @@ class YouTubeIngestion:
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
             "format": "bv*[height<=1080]+ba/b",
+            "js_runtimes":{
+                "node":{}
+            },
         }
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir

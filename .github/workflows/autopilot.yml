@@ -22,7 +22,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install System Dependencies (FFmpeg)
         run: |
@@ -49,6 +49,23 @@ jobs:
           # Debug check: verify cookies.txt size on runner
           echo "Cookies file line count:"
           wc -l cookies.txt || true
+          
+      - name: Verify Node and yt-dlp
+        run: |
+          echo "=== Node version ==="
+          node --version
+
+          echo "=== Node location ==="
+          which node
+
+          echo "=== yt-dlp version ==="
+          python -m yt_dlp --version
+
+          echo "=== yt-dlp package ==="
+          python -m pip show yt-dlp
+
+          echo "=== yt-dlp-ejs package ==="
+          python -m pip show yt-dlp-ejs
 
       - name: Run Daily Autopilot Pipeline
         run: |
