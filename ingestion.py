@@ -184,8 +184,24 @@ class YouTubeIngestion:
     def get_info(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Extracts complete info dictionary using yt-dlp without downloading."""
         if self._info_cache is None or force_refresh:
-            ydl_opts = self._get_ydl_options(audio_only=False)
+            ydl_opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": ["ios", "android", "mweb", "web"],
+                        "player_skip": ["webpage", "configs"],
+                    }
+                },
+                "js_runtimes": {
+                    "node": {}
+                },
+            }
+            # CRITICAL: Ensure format is NOT specified in metadata inspection queries
             ydl_opts.pop("format", None)
+            self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
             try:
                 with self._safe_youtube_dl(ydl_opts) as ydl:
                     self._info_cache = ydl.extract_info(self.url, download=False)
@@ -292,11 +308,23 @@ class YouTubeIngestion:
             return target_path
 
         # 1. Fetch direct stream URLs via yt-dlp
-        ydl_opts = {
+        ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "format": "bv*[height<=1080]+ba/b",
+            "skip_download": True,
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["ios", "android", "mweb", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
+            "js_runtimes": {
+                "node": {}
+            },
         }
+        # CRITICAL: Ensure format is NOT specified in metadata inspection queries
+        ydl_opts.pop("format", None)
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
@@ -306,12 +334,26 @@ class YouTubeIngestion:
                 video_url = info.get("url")
                 # If video and audio streams are separated (DASH)
                 requested_formats = info.get("requested_formats")
-                if requested_formats:
+                if requested_formats and len(requested_formats) >= 2:
                     v_url = requested_formats[0].get("url")
                     a_url = requested_formats[1].get("url")
+                elif requested_formats and len(requested_formats) == 1:
+                    v_url = requested_formats[0].get("url")
+                    a_url = None
                 else:
                     v_url = video_url
                     a_url = None
+
+                if not v_url:
+                    formats = info.get("formats", [])
+                    valid_v = [f for f in formats if f.get("vcodec") != "none" and f.get("url") and (f.get("height") or 0) <= 1080]
+                    if valid_v:
+                        best_v = max(valid_v, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+                        v_url = best_v.get("url")
+                    valid_a = [f for f in formats if f.get("acodec") != "none" and f.get("url") and f.get("vcodec") == "none"]
+                    if valid_a:
+                        best_a = max(valid_a, key=lambda f: f.get("abr") or 0)
+                        a_url = best_a.get("url")
         except Exception as e:
             err_msg = str(e).lower()
             if "sign in to confirm" in err_msg or "bot" in err_msg:

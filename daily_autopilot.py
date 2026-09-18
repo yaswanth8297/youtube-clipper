@@ -48,10 +48,11 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
+        "skip_download": True,
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "web"],
+                "player_client": ["ios", "android", "mweb", "web"],
                 "player_skip": ["webpage", "configs"],
             }
         },
@@ -62,6 +63,9 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
     if extra_opts:
         opts.update(extra_opts)
+
+    # CRITICAL: Ensure format is NOT specified in metadata inspection queries
+    opts.pop("format", None)
     return opts
 
 
@@ -195,7 +199,7 @@ def _build_channel_tab_url(handle_or_id: str, tab: str = "streams") -> str:
 def fetch_channel_via_ytdlp(
     handle: str = DEFAULT_HANDLE,
     tab: str = "streams",
-    max_items: int = 10,
+    max_items: int = 30,
     fallback_to_videos: bool = True,
 ) -> List[Dict[str, str]]:
     """Polls recent videos or streams via yt-dlp flat metadata extraction (zero YouTube Data API quota).
@@ -259,7 +263,7 @@ def fetch_channel_via_ytdlp(
 
 def fetch_channel_streams_via_ytdlp(
     handle: str = DEFAULT_HANDLE,
-    max_items: int = 10,
+    max_items: int = 30,
     fallback_to_videos: bool = True,
 ) -> List[Dict[str, str]]:
     """Polls recent live streams / past broadcasts from the /streams tab with fallback to /videos."""
@@ -274,13 +278,30 @@ def fetch_channel_streams_via_ytdlp(
 def is_video_ready_for_clipping(
     video_url: str,
     min_duration: int = 1800,
+    max_age_days: int = 30,
+    **kwargs: Any,
 ) -> Tuple[bool, str]:
-    """Inspects video metadata via yt-dlp to ensure stream is finished and meets duration criteria."""
+    """Inspects video metadata via yt-dlp to ensure stream is finished, meets duration, and within 30-day backlog."""
+    if "backlog_days" in kwargs:
+        max_age_days = kwargs["backlog_days"]
     try:
-        ydl_opts = get_ytdlp_opts({
-            "extract_flat": "in_playlist",
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
             "skip_download": True,
-        })
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["ios", "android", "mweb", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
+        }
+        if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
+            ydl_opts["cookiefile"] = COOKIE_FILE
+
+        # CRITICAL: Ensure format is NOT specified in metadata inspection queries
+        ydl_opts.pop("format", None)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
@@ -303,6 +324,26 @@ def is_video_ready_for_clipping(
                 thresh_desc = "30-minute" if min_duration == 1800 else f"{int(min_duration / 60)}-minute"
                 dur_display = int(dur_seconds) if dur_seconds.is_integer() else dur_seconds
                 return False, f"Video duration ({dur_display}s / {dur_seconds/60:.1f}m) is less than the {thresh_desc} threshold"
+
+            # 30-day stream backlog age check
+            if max_age_days and max_age_days > 0:
+                stream_dt = None
+                timestamp = info.get("timestamp") or info.get("release_timestamp")
+                if timestamp:
+                    try:
+                        stream_dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
+                    except Exception:
+                        pass
+                if not stream_dt and info.get("upload_date"):
+                    try:
+                        stream_dt = datetime.strptime(str(info["upload_date"]), "%Y%m%d").replace(tzinfo=timezone.utc)
+                    except Exception:
+                        pass
+
+                if stream_dt:
+                    age_days = (datetime.now(timezone.utc) - stream_dt).total_seconds() / 86400.0
+                    if age_days > max_age_days:
+                        return False, f"Stream is older than {max_age_days}-day backlog window ({age_days:.1f} days old; streamed on {stream_dt.strftime('%Y-%m-%d')})"
 
             # Accept completed streams where live_status == "was_live" or standard videos with duration >= min_duration
             return True, "Ready"
@@ -363,6 +404,7 @@ def run_daily_autopilot(
     channel_id: str = DEFAULT_CHANNEL_ID,
     handle: str = DEFAULT_HANDLE,
     min_duration: int = 1800,
+    backlog_days: int = 30,
     streams_only: bool = True,
     max_shorts: int = 5,
     upload_cooldown: int = 120,
@@ -384,19 +426,20 @@ def run_daily_autopilot(
     target_title = None
 
     if target_url:
-        ready, reason = is_video_ready_for_clipping(target_url, min_duration=min_duration)
+        ready, reason = is_video_ready_for_clipping(target_url, min_duration=min_duration, max_age_days=0)
         if not ready:
             print(f"[Autopilot] Target video {target_url} not eligible: {reason}")
             return {"status": "not_ready", "reason": reason, "published_shorts": []}
 
     if not target_url:
         feed_entries: List[Dict[str, str]] = []
+        discovery_limit = max(30, backlog_days)
         if streams_only:
-            print(f"[Autopilot] Prioritizing dedicated streams tab: https://www.youtube.com/{handle}/streams...")
-            feed_entries = fetch_channel_streams_via_ytdlp(handle, max_items=10)
+            print(f"[Autopilot] Prioritizing dedicated streams tab ({backlog_days}-day backlog): https://www.youtube.com/{handle}/streams...")
+            feed_entries = fetch_channel_streams_via_ytdlp(handle, max_items=discovery_limit)
             if not feed_entries:
                 print(f"[Autopilot] No entries found on /streams for {handle}. Falling back to /videos...")
-                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=10)
+                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=discovery_limit)
         else:
             print(f"[Autopilot] Querying public RSS feed for channel: {channel_id}...")
             feed_entries = fetch_channel_feed(channel_id)
@@ -406,7 +449,7 @@ def run_daily_autopilot(
 
             if not feed_entries:
                 print(f"[Autopilot] Querying recent uploads via yt-dlp handle {handle}...")
-                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=10)
+                feed_entries = fetch_channel_via_ytdlp(handle, tab="videos", max_items=discovery_limit)
 
         if not feed_entries:
             print("[Autopilot] No candidate videos or streams found. Exiting.")
@@ -418,7 +461,11 @@ def run_daily_autopilot(
                 print(f"[Autopilot] Skipping already-processed item: {vid_id} ('{entry['title']}')")
                 continue
 
-            ready, reason = is_video_ready_for_clipping(entry["url"], min_duration=min_duration)
+            ready, reason = is_video_ready_for_clipping(
+                entry["url"],
+                min_duration=min_duration,
+                max_age_days=backlog_days,
+            )
             if not ready:
                 print(f"[Autopilot] Candidate {vid_id} ('{entry['title']}') not ready: {reason}")
                 continue
@@ -430,7 +477,7 @@ def run_daily_autopilot(
             break
 
     if not target_url:
-        print("[Autopilot] All candidate videos/streams have already been processed or did not meet criteria. Nothing to do.")
+        print(f"[Autopilot] All candidate streams within {backlog_days}-day backlog have already been processed or did not meet criteria. Nothing to do.")
         return {"status": "all_processed", "published_shorts": []}
 
     print("\n" + "=" * 80)
@@ -440,6 +487,7 @@ def run_daily_autopilot(
     print(f"  * Video Title        : {target_title or 'Manual URL'}")
     print(f"  * Curated Shorts Goal: {max_shorts}")
     print(f"  * Min Video Duration : {min_duration}s ({min_duration/60:.1f}m)")
+    print(f"  * Backlog Window     : {backlog_days} days")
     print(f"  * Discovery Mode     : {'/streams tab prioritized' if streams_only else 'RSS / standard uploads'}")
     print(f"  * Framing Layout     : {layout.upper()}")
     print(f"  * YouTube Upload     : {'ENABLED (' + privacy.upper() + ')' if publish else 'DISABLED'}")
@@ -576,6 +624,12 @@ def main():
         help="Minimum video duration in seconds required to process (default: 1800)",
     )
     parser.add_argument(
+        "--backlog-days",
+        type=int,
+        default=30,
+        help="Maximum stream age in days to process from backlog (default: 30)",
+    )
+    parser.add_argument(
         "--streams-only",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -639,6 +693,7 @@ def main():
             channel_id=args.channel_id,
             handle=args.handle,
             min_duration=args.min_duration,
+            backlog_days=args.backlog_days,
             streams_only=args.streams_only,
             max_shorts=args.max_shorts,
             upload_cooldown=args.cooldown,
@@ -678,6 +733,7 @@ def main():
             "channel_id": args.channel_id,
             "handle": args.handle,
             "min_duration": args.min_duration,
+            "backlog_days": args.backlog_days,
             "streams_only": args.streams_only,
             "max_shorts": args.max_shorts,
             "upload_cooldown": args.cooldown,
@@ -697,6 +753,7 @@ def main():
     print(f"  * Channel ID      : {args.channel_id}")
     print(f"  * Handle          : {args.handle}")
     print(f"  * Min Duration    : {args.min_duration}s ({args.min_duration/60:.1f}m)")
+    print(f"  * Backlog Window  : {args.backlog_days} days")
     print(f"  * Streams First   : {args.streams_only}")
     print(f"  * Shorts Per Day  : {args.max_shorts}")
     print(f"  * YouTube Privacy : {args.privacy.upper()}")
