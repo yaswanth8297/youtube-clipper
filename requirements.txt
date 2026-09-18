@@ -12,3 +12,4 @@ feedparser
 apscheduler
 librosa
 requests
+yt-dlp[default]

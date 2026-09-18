@@ -75,12 +75,6 @@ class YouTubeIngestion:
     def _safe_youtube_dl(self, ydl_opts: Dict[str, Any]):
         """Yields a YoutubeDL instance wrapped with cookie fallback and database lock guardrails."""
         current_opts = dict(ydl_opts)
-        current_opts.setdefault("extractor_args", {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-                "player_skip": ["webpage", "configs"],
-            }
-        })
         if "cookiefile" not in current_opts and os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
             current_opts["cookiefile"] = os.path.abspath("cookies.txt")
 
@@ -158,12 +152,7 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
+            "format": "bv*[height<=1080]+ba/b",
         }
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
