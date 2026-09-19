@@ -387,3 +387,26 @@ class YouTubeIngestion:
             raise RuntimeError(f"FFmpeg slice download failed:\n{res.stderr}")
 
         return target_path
+
+
+
+def get_configured_ingestion(
+    url: str,
+    download_dir: str = "downloads",
+    cookies_file: Optional[str] = None,
+) -> YouTubeIngestion:
+    """Create a YouTubeIngestion instance with the project's cookie configuration."""
+    if cookies_file is None:
+        # Prefer a cookies.txt in the project root when it exists and is non-empty.
+        project_cookie = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "cookies.txt",
+        )
+        if os.path.exists(project_cookie) and os.path.getsize(project_cookie) > 0:
+            cookies_file = project_cookie
+
+    return YouTubeIngestion(
+        url=url,
+        download_dir=download_dir,
+        cookies_file=cookies_file,
+    )
