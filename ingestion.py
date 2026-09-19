@@ -152,10 +152,10 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
-            "format": "bv*[height<=1080]+ba/b",
-            "js_runtimes":{
-                "node":{}
+            "js_runtimes": {
+                "node": {}
             },
+            "format": "bv*[height<=1080]+ba/b",
         }
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
@@ -312,19 +312,11 @@ class YouTubeIngestion:
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["ios", "android", "mweb", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
+            "format": "bv*[height<=1080]+ba/b",
             "js_runtimes": {
                 "node": {}
             },
         }
-        # CRITICAL: Ensure format is NOT specified in metadata inspection queries
-        ydl_opts.pop("format", None)
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
