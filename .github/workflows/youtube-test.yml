@@ -30,6 +30,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "yt-dlp[default]"
+    
+      - name: Restore YouTube cookies
+        env:
+          COOKIES_DATA: ${{ secrets.COOKIES_TXT }}
+        run: |
+          echo "$COOKIES_DATA" > cookies.txt
+          echo "Cookie file size:"
+          wc -c cookies.txt
+          echo "Cookie file line count:"
+          wc -l cookies.txt
 
       - name: Show versions
         run: |
@@ -50,6 +60,7 @@ jobs:
           python -m yt_dlp \
             --verbose \
             --js-runtimes node \
+            --cookies cookies.txt \
             --list-formats \
             "https://www.youtube.com/watch?v=vHF41C7dNsY"
 
@@ -58,6 +69,7 @@ jobs:
           python -m yt_dlp \
             --verbose \
             --js-runtimes node \
+            --cookies cookies.txt \
             --dump-single-json \
             --no-download \
             "https://www.youtube.com/watch?v=vHF41C7dNsY"
