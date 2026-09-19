@@ -49,6 +49,7 @@ jobs:
         run: |
           python -m yt_dlp \
             --verbose \
+            --js-runtimes node \
             --list-formats \
             "https://www.youtube.com/watch?v=vHF41C7dNsY"
 
@@ -56,6 +57,7 @@ jobs:
         run: |
           python -m yt_dlp \
             --verbose \
+            --js-runtimes node \
             --dump-single-json \
             --no-download \
             "https://www.youtube.com/watch?v=vHF41C7dNsY"
