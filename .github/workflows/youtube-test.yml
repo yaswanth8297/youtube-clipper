@@ -64,6 +64,28 @@ jobs:
             --list-formats \
             "https://www.youtube.com/watch?v=vHF41C7dNsY"
 
+      - name: Test actual YouTube download
+        run: |
+          mkdir -p test_download
+          python -m yt_dlp \
+            --verbose \
+            --js-runtimes node \
+            --cookies cookies.txt \
+            -f "bv*[height<=360]+ba/b" \
+            --merge-output-format mp4 \
+            -o "test_download/test.%(ext)s" \
+            "https://www.youtube.com/watch?v=vHF41C7dNsY"
+
+          echo "=== Downloaded files ==="
+          ls -lh test_download/
+
+          echo "=== FFprobe ==="
+          ffprobe -v error \
+            -show_entries format=duration,size \
+            -show_entries stream=codec_name,width,height \
+            -of default=noprint_wrappers=1 \
+            test_download/test.mp4
+
       - name: Test metadata extraction
         run: |
           python -m yt_dlp \
