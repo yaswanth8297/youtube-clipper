@@ -26,14 +26,60 @@ jobs:
           TOKEN_DATA: ${{ secrets.TOKEN_JSON }}
           CLIENT_SECRETS: ${{ secrets.CLIENT_SECRETS_JSON }}
         run: |
-          echo "$TOKEN_DATA" > token.json
-          echo "$CLIENT_SECRETS" > client_secrets.json
+          printf '%s' "$TOKEN_DATA" > token.json
+          printf '%s' "$CLIENT_SECRETS" > client_secrets.json
 
-          echo "Checking credential files..."
-          python -m json.tool token.json > /dev/null
-          python -m json.tool client_secrets.json > /dev/null
+          echo "=== Checking TOKEN_JSON secret ==="
+          python - <<'PY'
+          import json
 
-          echo "Credential JSON files are valid."
+          with open("token.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          print("TOKEN_JSON is valid JSON.")
+          print("Top-level fields:")
+          print(", ".join(sorted(data.keys())))
+
+          required = [
+              "token",
+              "refresh_token",
+              "token_uri",
+              "client_id",
+              "client_secret",
+          ]
+
+          missing = [key for key in required if not data.get(key)]
+
+          if missing:
+              raise RuntimeError(
+                  "TOKEN_JSON is missing required fields: "
+                  + ", ".join(missing)
+              )
+
+          print("Required OAuth fields are present.")
+          PY
+
+          echo "=== Checking CLIENT_SECRETS_JSON secret ==="
+          python - <<'PY'
+          import json
+
+          with open("client_secrets.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          print("CLIENT_SECRETS_JSON is valid JSON.")
+          print("Top-level fields:")
+          print(", ".join(sorted(data.keys())))
+
+          if "installed" not in data and "web" not in data:
+              raise RuntimeError(
+                  "CLIENT_SECRETS_JSON does not contain an 'installed' "
+                  "or 'web' OAuth client configuration."
+              )
+
+          print("OAuth client configuration is present.")
+          PY
+
+          echo "Both credential files passed JSON validation."
 
       - name: Test YouTube authentication
         run: |
