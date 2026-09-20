@@ -310,24 +310,38 @@ class YouTubeIngestion:
         source_prefix = f"{video_id}_{int(start_sec)}_{int(end_sec)}_source"
         temp_template = os.path.join(self.download_dir, source_prefix + ".%(ext)s")
 
+        # Clean up any stale partial files from prior aborted runs
+        for f in os.listdir(self.download_dir):
+            if f.startswith(source_prefix):
+                try:
+                    os.remove(os.path.join(self.download_dir, f))
+                except OSError:
+                    pass
+
         # Let yt-dlp make the authenticated YouTube request and download only
-        # the requested range. Do not pass temporary googlevideo URLs directly
-        # to a separate FFmpeg HTTP request, which can result in HTTP 403.
+        # the requested range. We set force_keyframes_at_cuts=False to prevent
+        # FFmpeg from crashing with access violations during in-flight network decoding;
+        # the subsequent local FFmpeg pass normalizes keyframes, container, and moov atom.
+        format_selector = (
+            "bestvideo[protocol*=m3u8][height<=1080]+bestaudio[protocol*=m3u8]/"
+            "bestvideo[height<=1080]+bestaudio/"
+            "bv*[height<=1080]+ba/b"
+        )
+
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "retries": 10,
             "fragment_retries": 10,
-            "buffersize": 1024 * 64,
-            "format": "bv*[height<=1080]+ba/b",
+            "format": format_selector,
             "js_runtimes": {"node": {}},
             "outtmpl": temp_template,
             "merge_output_format": "mp4",
             "download_ranges": yt_dlp.utils.download_range_func(
                 None, [(start_sec, end_sec)]
             ),
-            "force_keyframes_at_cuts": True,
+            "force_keyframes_at_cuts": False,
         }
 
         if self.ffmpeg_dir:
