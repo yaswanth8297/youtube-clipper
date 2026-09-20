@@ -2,7 +2,7 @@ google-genai
 python-dotenv
 yt-dlp
 faster-whisper
-opencv-python-headless
+opencv-python-headless==4.10.0.84
 google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2

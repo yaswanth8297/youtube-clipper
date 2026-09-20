@@ -38,7 +38,7 @@ jobs:
           pip install -r requirements.txt
 
           # Ensure a clean OpenCV installation for face detection.
-          pip install --upgrade --force-reinstall opencv-python-headless
+          pip install --force-reinstall "opencv-python-headless==4.10.0.84"
 
           # Ensure the runner uses the current yt-dlp + EJS support.
           pip install --upgrade "yt-dlp[default]"
