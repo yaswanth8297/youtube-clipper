@@ -3,6 +3,7 @@ import argparse
 import os
 import subprocess
 import sys
+import shutil
 from typing import Any, Dict, List, Optional
 
 import yt_dlp
@@ -171,7 +172,21 @@ def transcribe_candidate_context_audio(
 ) -> List[Dict[str, Any]]:
     """Transcribes audio slices around the top candidate zones for LLM evaluation."""
     ffmpeg_dir = find_ffmpeg_dir()
-    ffmpeg_bin = os.path.join(ffmpeg_dir, "ffmpeg.exe") if ffmpeg_dir else "ffmpeg"
+    ffmpeg_bin = None
+
+    # Use the executable available on the current platform.
+    # GitHub Actions runs Linux, where the executable is "ffmpeg",
+    # while Windows uses "ffmpeg.exe".
+    ffmpeg_bin = shutil.which("ffmpeg")
+
+    if not ffmpeg_bin:
+        if ffmpeg_dir:
+            ffmpeg_bin = os.path.join(
+                ffmpeg_dir,
+                "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            )
+        else:
+            ffmpeg_bin = "ffmpeg"
 
     print(f"\n[Transcribing] Loading Whisper ({model_size}) to transcribe top candidate context...")
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
@@ -312,25 +327,18 @@ def render_short(
     )
 
     cam_info = detect_webcam_region(raw_slice_path)
-    if cam_info.is_fullscreen_facecam or layout in ("fullscreen", "facecam"):
+    if layout == "split":
+        subtitle_margin = 1050
+        subtitle_align = 2
+    elif cam_info.is_fullscreen_facecam or layout in ("fullscreen", "facecam"):
         subtitle_margin = 220
         subtitle_align = 2
-    elif not cam_info.has_webcam:
-        subtitle_margin = 220
-        subtitle_align = 2
-    elif layout == "split":
-        subtitle_margin = 630
-        subtitle_align = 8
     elif layout == "blur":
         subtitle_margin = 220
         subtitle_align = 2
     else:
-        if cam_info.has_webcam:
-            subtitle_margin = 630
-            subtitle_align = 8
-        else:
-            subtitle_margin = 220
-            subtitle_align = 2
+        subtitle_margin = 1050 if cam_info.has_webcam else 220
+        subtitle_align = 2
 
     generate_ass_subtitles(
         video_path=raw_slice_path,
