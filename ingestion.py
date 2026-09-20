@@ -295,106 +295,93 @@ class YouTubeIngestion:
     def download_video_section(
         self, start_sec: float, end_sec: float, output_filename: Optional[str] = None
     ) -> str:
-        """Downloads and remuxes a clean, playable timestamp chunk with valid MP4 moov atom."""
+        """Download a timestamped YouTube section using yt-dlp, then normalize it to MP4."""
         metadata = self.extract_metadata()
         video_id = metadata.get("id", "video")
-        duration = max(1.0, float(end_sec) - float(start_sec))
+        start_sec = max(0.0, float(start_sec))
+        end_sec = max(start_sec + 1.0, float(end_sec))
 
         if not output_filename:
             output_filename = f"{video_id}_{int(start_sec)}_{int(end_sec)}.mp4"
-
         target_path = os.path.join(self.download_dir, output_filename)
         if os.path.exists(target_path) and os.path.getsize(target_path) > 1024:
             return target_path
 
-        # 1. Fetch direct stream URLs via yt-dlp
+        source_prefix = f"{video_id}_{int(start_sec)}_{int(end_sec)}_source"
+        temp_template = os.path.join(self.download_dir, source_prefix + ".%(ext)s")
+
+        # Let yt-dlp make the authenticated YouTube request and download only
+        # the requested range. Do not pass temporary googlevideo URLs directly
+        # to a separate FFmpeg HTTP request, which can result in HTTP 403.
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "skip_download": True,
+            "noplaylist": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "buffersize": 1024 * 64,
             "format": "bv*[height<=1080]+ba/b",
-            "js_runtimes": {
-                "node": {}
-            },
+            "js_runtimes": {"node": {}},
+            "outtmpl": temp_template,
+            "merge_output_format": "mp4",
+            "download_ranges": yt_dlp.utils.download_range_func(
+                None, [(start_sec, end_sec)]
+            ),
+            "force_keyframes_at_cuts": True,
         }
+
+        if self.ffmpeg_dir:
+            ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
+
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
-                info = ydl.extract_info(self.url, download=False)
-                if not info:
-                    raise RuntimeError(f"Failed to extract video info for {self.url}")
-                video_url = info.get("url")
-                # If video and audio streams are separated (DASH)
-                requested_formats = info.get("requested_formats")
-                if requested_formats and len(requested_formats) >= 2:
-                    v_url = requested_formats[0].get("url")
-                    a_url = requested_formats[1].get("url")
-                elif requested_formats and len(requested_formats) == 1:
-                    v_url = requested_formats[0].get("url")
-                    a_url = None
-                else:
-                    v_url = video_url
-                    a_url = None
-
-                if not v_url:
-                    formats = info.get("formats", [])
-                    valid_v = [f for f in formats if f.get("vcodec") != "none" and f.get("url") and (f.get("height") or 0) <= 1080]
-                    if valid_v:
-                        best_v = max(valid_v, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
-                        v_url = best_v.get("url")
-                    valid_a = [f for f in formats if f.get("acodec") != "none" and f.get("url") and f.get("vcodec") == "none"]
-                    if valid_a:
-                        best_a = max(valid_a, key=lambda f: f.get("abr") or 0)
-                        a_url = best_a.get("url")
+                ydl.download([self.url])
         except Exception as e:
             err_msg = str(e).lower()
             if "sign in to confirm" in err_msg or "bot" in err_msg:
                 print("\n" + "=" * 78)
-                print("[BOT VERIFICATION ERROR] YouTube requires authentication to fetch stream URLs.")
-                print("To bypass this, please export cookies from your browser into 'cookies.txt'")
-                print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
+                print("[BOT VERIFICATION ERROR]")
+                print("YouTube requires authentication for this video.")
+                print("Please provide a fresh cookies.txt file.")
                 print("=" * 78 + "\n")
-            raise
+            raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
+
+        candidates = [
+            os.path.join(self.download_dir, f)
+            for f in os.listdir(self.download_dir)
+            if f.startswith(source_prefix) and os.path.isfile(os.path.join(self.download_dir, f))
+        ]
+        if not candidates:
+            raise FileNotFoundError(
+                f"yt-dlp completed but no temporary video file was found in {self.download_dir}"
+            )
+        source_path = max(candidates, key=os.path.getsize)
 
         ffmpeg_bin = shutil.which("ffmpeg")
-
         if not ffmpeg_bin:
             if self.ffmpeg_dir:
                 ffmpeg_bin = os.path.join(
-                    self.ffmpeg_dir,
-                    "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+                    self.ffmpeg_dir, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
                 )
             else:
                 ffmpeg_bin = "ffmpeg"
 
-        # 2. Cut with explicit duration and faststart header
-        if a_url:
-            cmd = [
-                ffmpeg_bin, "-y",
-                "-ss", str(float(start_sec)), "-i", v_url,
-                "-ss", str(float(start_sec)), "-i", a_url,
-                "-t", str(duration),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart",
-                target_path,
-            ]
-        else:
-            cmd = [
-                ffmpeg_bin, "-y",
-                "-ss", str(float(start_sec)), "-i", v_url,
-                "-t", str(duration),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart",
-                target_path,
-            ]
-
+        cmd = [
+            ffmpeg_bin, "-y", "-i", source_path,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", target_path,
+        ]
         res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0 or not os.path.exists(target_path) or os.path.getsize(target_path) < 1024:
-            raise RuntimeError(f"FFmpeg slice download failed:\n{res.stderr}")
+        if (res.returncode != 0 or not os.path.exists(target_path)
+                or os.path.getsize(target_path) < 1024):
+            raise RuntimeError(f"FFmpeg conversion failed:\n{res.stderr}")
 
+        try:
+            os.remove(source_path)
+        except OSError:
+            pass
         return target_path
 
 
