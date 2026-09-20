@@ -41,16 +41,16 @@ import numpy as np
 
 from ingestion import find_ffmpeg_dir
 
-DRDONUT_FACECAM_NORM = {"x": 0.0, "y": 0.18, "w": 0.26, "h": 0.32}
-DRDONUT_FACECAM_CROP = "w=trunc(in_w*0.26/2)*2:h=trunc(in_h*0.32/2)*2:x=0:y=trunc(in_h*0.18/2)*2"
+DRDONUT_FACECAM_NORM = {"x": 0.01, "y": 0.12, "w": 0.23, "h": 0.36}
+DRDONUT_FACECAM_CROP = "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=max(0\\,iw*0.01):y=max(0\\,ih*0.12)"
 
 FACECAM_PRESETS: Dict[str, str] = {
     "auto": "auto",
     "top-left": DRDONUT_FACECAM_CROP,
     "tl": DRDONUT_FACECAM_CROP,
     "drdonut": DRDONUT_FACECAM_CROP,
-    "top-right": "w=trunc(in_w*0.26/2)*2:h=trunc(in_h*0.32/2)*2:x=in_w-trunc(in_w*0.26/2)*2:y=trunc(in_h*0.18/2)*2",
-    "tr": "w=trunc(in_w*0.26/2)*2:h=trunc(in_h*0.32/2)*2:x=in_w-trunc(in_w*0.26/2)*2:y=trunc(in_h*0.18/2)*2",
+    "top-right": "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)",
+    "tr": "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)",
     "bottom-right": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "br": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "bottom-left": "w=in_w*0.32:h=in_h*0.48:x=0:y=in_h*0.52",
@@ -277,12 +277,12 @@ def detect_webcam_face(
     if tr_face_count > 0 and tr_face_count >= tl_face_count:
         has_webcam = True
         corner = "top-right"
-        crop_filter = "crop=540:360:in_w-540:0"
+        crop_filter = "crop=w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=in_w-min(iw*0.23\\,460):y=max(0\\,ih*0.12)"
         details = f"Face detected in top-right ({tr_face_count} detection(s) across {frames_checked} frames)"
     elif tl_face_count > 0:
         has_webcam = True
         corner = "top-left"
-        crop_filter = "crop=540:360:0:0"
+        crop_filter = f"crop={DRDONUT_FACECAM_CROP}"
         details = f"Face detected in top-left ({tl_face_count} detection(s) across {frames_checked} frames)"
     else:
         has_webcam = False
@@ -546,16 +546,13 @@ def format_vertical_video(
             if custom_box and str(custom_box).strip().lower() not in ("auto", "none", "null", "top-left"):
                 parsed_crop = parse_crop_box(custom_box)
                 cam_crop = f"crop={parsed_crop}" if (parsed_crop and not parsed_crop.startswith("crop=")) else (parsed_crop or DRDONUT_FACECAM_CROP)
-            elif cam_info.has_webcam and cam_info.crop_filter:
-                cam_crop = cam_info.crop_filter
+            elif cam_info.has_webcam and cam_info.corner == "top-right":
+                cam_crop = cam_info.crop_filter or "crop=w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)"
             else:
-                # DrDonut hardcoded crop fallback:
-                # x=0, y=int(in_h * 0.18), w=int(in_w * 0.26), h=int(in_h * 0.32)
-                cw = (int(w_in * 0.26) // 2) * 2
-                ch = (int(h_in * 0.32) // 2) * 2
-                cx = 0
-                cy = (int(h_in * 0.18) // 2) * 2
-                cam_crop = f"crop={cw}:{ch}:{cx}:{cy}"
+                # DrDonut tightly isolated webcam crop:
+                # Isolates webcam box without Twitch/YouTube chat on the right or Minecraft world/trees below:
+                # crop=w=min(iw*0.23\,460):h=min(ih*0.36\,390):x=max(0\,iw*0.01):y=max(0\,ih*0.12)
+                cam_crop = DRDONUT_FACECAM_CROP
 
             if not cam_crop.startswith("crop="):
                 cam_crop = f"crop={cam_crop}"
