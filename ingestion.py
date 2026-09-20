@@ -356,7 +356,16 @@ class YouTubeIngestion:
                 print("=" * 78 + "\n")
             raise
 
-        ffmpeg_bin = os.path.join(self.ffmpeg_dir, "ffmpeg.exe") if self.ffmpeg_dir else "ffmpeg"
+        ffmpeg_bin = shutil.which("ffmpeg")
+
+        if not ffmpeg_bin:
+            if self.ffmpeg_dir:
+                ffmpeg_bin = os.path.join(
+                    self.ffmpeg_dir,
+                    "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+                )
+            else:
+                ffmpeg_bin = "ffmpeg"
 
         # 2. Cut with explicit duration and faststart header
         if a_url:
