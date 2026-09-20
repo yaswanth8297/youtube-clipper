@@ -98,8 +98,6 @@ def merge_candidate_windows(
     type_priority = {"DUAL_SIGNAL": 0, "HEATMAP_ONLY": 1, "AUDIO_ONLY": 2}
     merged.sort(key=lambda c: (type_priority[c["type"]], -c["heatmap_value"], c["clip_start"]))
     return merged
-
-
 def find_overlapping_highlights(
     heatmap_peaks: List[Dict[str, Any]],
     audio_peaks: List[float],

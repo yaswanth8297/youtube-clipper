@@ -31,6 +31,8 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
+          # Ensure the runner uses the current yt-dlp + EJS support.
+          pip install --upgrade "yt-dlp[default]"
 
       - name: Restore Cloud Credentials & Cookies
         env:
