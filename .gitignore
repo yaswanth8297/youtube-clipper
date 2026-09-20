@@ -29,7 +29,11 @@ models/
 *.log
 autopilot.log
 processed_videos.json
-
+token.json
+token.pickle
+client_secret.json
+client_secrets.json
+.env
 # Virtual Environment & Python cache
 .venv/
 env/

@@ -1,0 +1,107 @@
+name: YouTube OAuth Authentication Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-youtube-auth:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Google API dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2
+
+      - name: Restore YouTube OAuth credentials
+        env:
+          TOKEN_DATA: ${{ secrets.TOKEN_JSON }}
+          CLIENT_SECRETS: ${{ secrets.CLIENT_SECRETS_JSON }}
+        run: |
+          echo "$TOKEN_DATA" > token.json
+          echo "$CLIENT_SECRETS" > client_secrets.json
+
+          echo "Checking credential files..."
+          python -m json.tool token.json > /dev/null
+          python -m json.tool client_secrets.json > /dev/null
+
+          echo "Credential JSON files are valid."
+
+      - name: Test YouTube authentication
+        run: |
+          python - <<'PY'
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+
+          SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+          print("Loading token.json...")
+          creds = Credentials.from_authorized_user_file(
+              "token.json",
+              SCOPES
+          )
+
+          print(f"Credential valid before refresh: {creds.valid}")
+          print(f"Credential expired before refresh: {creds.expired}")
+          print(f"Refresh token available: {bool(creds.refresh_token)}")
+
+          if creds.expired:
+              if not creds.refresh_token:
+                  raise RuntimeError(
+                      "OAuth credential is expired and has no refresh token."
+                  )
+
+              print("Refreshing OAuth access token...")
+              creds.refresh(Request())
+
+          print(f"Credential valid after refresh: {creds.valid}")
+          print(f"Credential expired after refresh: {creds.expired}")
+
+          if not creds.valid:
+              raise RuntimeError(
+                  "YouTube OAuth credential is still invalid after refresh."
+              )
+
+          print("Building YouTube API client...")
+          youtube = build(
+              "youtube",
+              "v3",
+              credentials=creds
+          )
+
+          print("Requesting authenticated YouTube channel information...")
+
+          response = youtube.channels().list(
+              part="snippet",
+              mine=True
+          ).execute()
+
+          items = response.get("items", [])
+
+          if not items:
+              raise RuntimeError(
+                  "Authentication succeeded, but YouTube returned no channel."
+              )
+
+          channel = items[0]
+          title = channel["snippet"]["title"]
+          channel_id = channel["id"]
+
+          print("=" * 60)
+          print("YOUTUBE AUTHENTICATION SUCCESSFUL")
+          print("=" * 60)
+          print(f"Channel: {title}")
+          print(f"Channel ID: {channel_id}")
+          print("=" * 60)
+          print("The GitHub Actions runner can authenticate with YouTube.")
+          print("No video was uploaded.")
+          PY
