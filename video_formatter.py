@@ -33,6 +33,7 @@ using two bulletproof, non-failing FFmpeg pipelines:
 """
 
 import os
+import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple, Union
 import cv2
@@ -41,16 +42,16 @@ import numpy as np
 
 from ingestion import find_ffmpeg_dir
 
-DRDONUT_FACECAM_NORM = {"x": 0.01, "y": 0.12, "w": 0.23, "h": 0.36}
-DRDONUT_FACECAM_CROP = "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=max(0\\,iw*0.01):y=max(0\\,ih*0.12)"
+DRDONUT_FACECAM_NORM = {"x": 0.0, "y": 0.0, "w": 0.2385, "h": 0.2389}
+DRDONUT_FACECAM_CROP = "w=458:h=258:x=0:y=0"
 
 FACECAM_PRESETS: Dict[str, str] = {
     "auto": "auto",
     "top-left": DRDONUT_FACECAM_CROP,
     "tl": DRDONUT_FACECAM_CROP,
     "drdonut": DRDONUT_FACECAM_CROP,
-    "top-right": "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)",
-    "tr": "w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)",
+    "top-right": "w=458:h=258:x=in_w-458:y=0",
+    "tr": "w=458:h=258:x=in_w-458:y=0",
     "bottom-right": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "br": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "bottom-left": "w=in_w*0.32:h=in_h*0.48:x=0:y=in_h*0.52",
@@ -449,208 +450,68 @@ def format_vertical_video(
     subtitle_path: Optional[str] = None,
     output_path: str = "output/vertical_highlight.mp4",
     layout: str = "split",
-    split_top_height: int = 760,
-    split_bottom_height: int = 1160,
-    crf: int = 20,
-    preset: str = "fast",
+    facecam_box: Optional[str] = None,
+    blur_aspect: str = "16:9",
     **kwargs,
 ) -> str:
-    """Converts 16:9 stream/video to 9:16 (1080x1920) vertical Short format.
-
-    Uses two bulletproof, non-failing FFmpeg pipelines:
-
-    1. Mode A: Stacked Split-Screen (layout='split')
-       - Top Frame (Webcam Window):
-         Crops into DrDonut's facecam box, scales to 1080x{split_top_height}, and adds a subtle seam divider:
-         [0:v]crop=w=CW:h=CH:x=CX:y=CY,scale=1080:760:force_original_aspect_ratio=increase,crop=1080:760,setsar=1,drawbox=y=ih-3:h=3:color=black@0.8:t=fill[cam]
-       - Bottom Frame (Gameplay Window):
-         Crops the center of gameplay screen (focusing on crosshair/action) and scales to 1080x{split_bottom_height}:
-         [0:v]crop=w=GW:h=GH:x=GX:y=GY,scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[game]
-       - Stacking:
-         [cam][game]vstack=inputs=2[v] (760 + 1160 = exactly 1920 height).
-       - Subtitle Placement:
-         [v]subtitles='SUBS_PATH':force_style='Alignment=2,MarginV=1050'[vout] (burned directly across the middle seam).
-
-    2. Mode B: Blurred-Background (layout='blur')
-       - For full-screen gameplay or when explicitly requested:
-         [0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];
-         [0:v]scale=1080:-1[fg];
-         [bg][fg]overlay=(W-w)/2:(H-h)/2[v];
-         [v]subtitles='SUBS_PATH':force_style='Alignment=2,MarginV=300'[vout]
-
-    Args:
-        input_video_path (str): Path to source 16:9 MP4 video.
-        subtitle_path (str, optional): Path to .ass subtitle file to burn in.
-        output_path (str): Target output MP4 file path.
-        layout (str): Layout mode ('split', 'blur', 'auto'). Defaults to 'split'.
-        split_top_height (int): Height of top facecam section (default: 760).
-        split_bottom_height (int): Height of bottom gameplay section (default: 1160).
-        crf (int): Quality factor for libx264 (default: 20).
-        preset (str): Encoding speed preset (default: 'fast').
-
-    Returns:
-        str: Absolute path to the generated 9:16 vertical MP4 video.
-    """
+    """Renders a pristine 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom)."""
     input_video_path = os.path.abspath(input_video_path)
     output_path = os.path.abspath(output_path)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    if not os.path.exists(input_video_path):
-        raise FileNotFoundError(f"Input video not found: {input_video_path}")
-
-    # Ensure total canvas height is exactly 1920
-    if split_top_height + split_bottom_height != 1920:
-        split_bottom_height = 1920 - split_top_height
-
     # Locate ffmpeg executable
     ffmpeg_dir = find_ffmpeg_dir()
-    ffmpeg_bin = os.path.join(ffmpeg_dir, "ffmpeg.exe") if ffmpeg_dir else "ffmpeg"
+    if ffmpeg_dir and ffmpeg_dir not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+    ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
 
-    # Step 1: Face-Based Layout Detection
-    cam_info = detect_webcam_face(input_video_path, sample_frames=3)
-    req_layout = (layout or "split").strip().lower()
-
-    if req_layout == "blur":
-        active_layout = "blur"
-        print("[Video Formatter] Layout explicitly requested as 'blur' (Blurred-Background).")
+    # Pure two-stream vertical stack: 800px top facecam + 1120px bottom gameplay = 1920px
+    if str(layout).strip().lower() == "blur":
+        base_filter = (
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];"
+            "[0:v]scale=1080:-1[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2[v_stacked]"
+        )
     else:
-        active_layout = "split"
-        if cam_info.has_webcam:
-            print(
-                f"[Video Formatter] Face detected in {cam_info.corner} webcam region! "
-                f"Rendering using Split Layout ({cam_info.corner} webcam top, content bottom)."
-            )
-        else:
-            print(
-                f"[Video Formatter] No face detected across sample frames ({cam_info.details}). "
-                f"Enforcing 'split' layout using hardcoded DrDonut top-left webcam crop."
-            )
+        cam_crop_str = parse_crop_box(facecam_box) if facecam_box else DRDONUT_FACECAM_CROP
+        if not cam_crop_str:
+            cam_crop_str = DRDONUT_FACECAM_CROP
+        if not cam_crop_str.startswith("crop="):
+            cam_crop_str = f"crop={cam_crop_str}"
 
-    # Step 2: Probe Dimensions for exact crop math
-    dimensions = probe_video_dimensions(input_video_path)
-    if dimensions:
-        w_in, h_in = dimensions
-        print(f"[Video Formatter] Probed video dimensions: {w_in}x{h_in}")
-    else:
-        w_in, h_in = 1920, 1080
-        print("[Video Formatter] Warning: Could not probe video dimensions. Using standard 1920x1080 reference.")
-
-    has_subtitles = bool(
-        subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0
-    )
-
-    def _execute_render(target_layout: str) -> str:
-        if target_layout == "split":
-            # 1. Top Webcam Crop (CW, CH, CX, CY)
-            custom_box = kwargs.get("facecam_box")
-            if custom_box and str(custom_box).strip().lower() not in ("auto", "none", "null", "top-left"):
-                parsed_crop = parse_crop_box(custom_box)
-                cam_crop = f"crop={parsed_crop}" if (parsed_crop and not parsed_crop.startswith("crop=")) else (parsed_crop or DRDONUT_FACECAM_CROP)
-            elif cam_info.has_webcam and cam_info.corner == "top-right":
-                cam_crop = cam_info.crop_filter or "crop=w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=iw-min(iw*0.23\\,460):y=max(0\\,ih*0.12)"
-            else:
-                # DrDonut tightly isolated webcam crop:
-                # Isolates webcam box without Twitch/YouTube chat on the right or Minecraft world/trees below:
-                # crop=w=min(iw*0.23\,460):h=min(ih*0.36\,390):x=max(0\,iw*0.01):y=max(0\,ih*0.12)
-                cam_crop = DRDONUT_FACECAM_CROP
-
-            if not cam_crop.startswith("crop="):
-                cam_crop = f"crop={cam_crop}"
-
-            # 2. Bottom Gameplay Crop (GW, GH, GX, GY)
-            # Center-crops the 16:9 stream down to match the bottom window aspect ratio, focusing on crosshair
-            gw = min(w_in, (int(h_in * (1080.0 / split_bottom_height)) // 2) * 2)
-            gh = h_in
-            gx = max(0, (w_in - gw) // 2)
-            gy = 0
-            game_crop = f"crop={gw}:{gh}:{gx}:{gy}"
-
-            print(
-                f"[Video Formatter] Rendering via Mode A (Stacked Split-Screen): "
-                f"Top Cam ({cam_crop} -> 1080x{split_top_height}) + "
-                f"Bottom Gameplay ({game_crop} -> 1080x{split_bottom_height}) -> 1080x1920..."
-            )
-            base_filtergraph = (
-                f"[0:v]{cam_crop},"
-                f"scale=1080:{split_top_height}:force_original_aspect_ratio=increase,"
-                f"crop=1080:{split_top_height},setsar=1,"
-                f"drawbox=y=ih-3:h=3:color=black@0.8:t=fill[cam];"
-                f"[0:v]{game_crop},"
-                f"scale=1080:{split_bottom_height}:force_original_aspect_ratio=increase,"
-                f"crop=1080:{split_bottom_height},setsar=1[game];"
-                f"[cam][game]vstack=inputs=2[v]"
-            )
-        else:
-            print(
-                "[Video Formatter] Rendering via Mode B (Blurred-Background): "
-                "1080x1920 blurred canvas with clean centered foreground overlay..."
-            )
-            base_filtergraph = (
-                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];"
-                "[0:v]scale=1080:-1[fg];"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2[v]"
-            )
-
-        if has_subtitles:
-            assert subtitle_path is not None
-            sub_path_abs = os.path.abspath(subtitle_path)
-            sync_ass_subtitle_placement(sub_path_abs, layout=target_layout)
-            sub_dir = os.path.dirname(sub_path_abs)
-            sub_file = os.path.basename(sub_path_abs)
-            work_dir = sub_dir
-
-            # Burn .ass subtitles: across middle seam (y ≈ 800-880) for split, lower third for blur
-            if target_layout == "split":
-                sub_align = 2
-                sub_margin = 1050  # 1920 - 1050 = 870, sitting cleanly on the middle seam
-            else:
-                sub_align = 2
-                sub_margin = 300   # Lower third
-
-            sub_file_escaped = sub_file.replace("'", "\\'")
-            filter_complex = (
-                f"{base_filtergraph};"
-                f"[v]subtitles='{sub_file_escaped}':force_style='Alignment={sub_align},MarginV={sub_margin}'[vout]"
-            )
-        else:
-            work_dir = os.path.dirname(input_video_path)
-            filter_complex = f"{base_filtergraph};[v]null[vout]"
-
-        cmd = [
-            ffmpeg_bin, "-y",
-            "-i", input_video_path,
-            "-filter_complex", filter_complex,
-            "-map", "[vout]",
-            "-map", "0:a?",
-            "-c:v", "libx264",
-            "-preset", preset,
-            "-crf", str(crf),
-            "-c:a", "aac",
-            "-b:a", "128k",
-            output_path,
-        ]
-
-        print(f"[Video Formatter] Executing FFmpeg command ({target_layout}) -> {output_path}...")
-        res = subprocess.run(
-            cmd,
-            cwd=work_dir,
-            capture_output=True,
-            text=True,
+        base_filter = (
+            f"[0:v]{cam_crop_str},"
+            "scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800[top_cam];"
+            "[0:v]crop=w=ih*(9/16)*0.85:h=ih:x=(iw-ow)/2:y=0,"
+            "scale=1080:1120:force_original_aspect_ratio=increase,crop=1080:1120[bot_game];"
+            "[top_cam][bot_game]vstack=inputs=2[v_stacked]"
         )
 
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg vertical formatting failed:\n{res.stderr}")
+    if subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0:
+        sub_arg = subtitle_path.replace("\\", "/").replace(":", "\\:")
+        filter_complex = (
+            f"{base_filter};"
+            f"[v_stacked]subtitles='{sub_arg}':force_style='Alignment=2,MarginV=1000,FontSize=18'[v_out]"
+        )
+        out_map = "[v_out]"
+    else:
+        filter_complex = f"{base_filter};[v_stacked]null[v_out]"
+        out_map = "[v_out]"
 
-        if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
-            raise FileNotFoundError(f"Failed to create vertical output video: {output_path}")
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-i", input_video_path,
+        "-filter_complex", filter_complex,
+        "-map", out_map,
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        output_path,
+    ]
 
-        return output_path
-
-    # Execute render with active layout
-    _execute_render(active_layout)
-
-    print(
-        f"[Video Formatter] Successfully finalized vertical Short: {output_path} "
-        f"({os.path.getsize(output_path) / (1024 * 1024):.2f} MB)"
-    )
+    print(f"[Video Formatter] Executing FFmpeg stacked render ({layout}) -> {output_path}...")
+    subprocess.run(cmd, check=True)
     return output_path
