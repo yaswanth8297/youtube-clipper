@@ -30,9 +30,43 @@ jobs:
       - name: Install Python Dependencies
         run: |
           pip install --upgrade pip
+
+          # Remove conflicting OpenCV variants before installing the
+          # headless package used by GitHub Actions.
+          pip uninstall -y opencv-python opencv-contrib-python opencv-python-headless opencv-contrib-python-headless || true
+
           pip install -r requirements.txt
+
+          # Ensure a clean OpenCV installation for face detection.
+          pip install --upgrade --force-reinstall opencv-python-headless
+
           # Ensure the runner uses the current yt-dlp + EJS support.
           pip install --upgrade "yt-dlp[default]"
+
+      - name: Verify OpenCV
+        run: |
+          python - <<'PY'
+          import cv2
+
+          print("=== OpenCV verification ===")
+          print("OpenCV version:", cv2.__version__)
+          print("cv2 location:", cv2.__file__)
+          print("CascadeClassifier:", hasattr(cv2, "CascadeClassifier"))
+          print("cv2.data:", hasattr(cv2, "data"))
+
+          if not hasattr(cv2, "CascadeClassifier"):
+              raise RuntimeError(
+                  "OpenCV is incorrectly installed: "
+                  "cv2.CascadeClassifier is missing"
+              )
+
+          if not hasattr(cv2, "data"):
+              raise RuntimeError(
+                  "OpenCV is incorrectly installed: cv2.data is missing"
+              )
+
+          print("OpenCV verification: OK")
+          PY
 
       - name: Restore Cloud Credentials & Cookies
         env:
