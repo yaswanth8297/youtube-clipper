@@ -152,7 +152,5 @@ class TestLLMCurator(unittest.TestCase):
         snapped = snap_to_hook_onset(50.0, transcript_with_fillers)
         # Should skip ALL leading filler words and snap strictly to "don't" at 55.0s
         self.assertEqual(snapped, 55.0)
-
-
 if __name__ == "__main__":
     unittest.main()
