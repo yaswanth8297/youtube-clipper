@@ -29,6 +29,7 @@ import requests
 import yt_dlp  # type: ignore
 
 from test_pipeline import cleanup_downloads_dir, run_pipeline
+from ingestion import get_configured_ingestion
 
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
@@ -55,6 +56,10 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
                 "player_client": ["ios", "android", "mweb", "web"],
                 "player_skip": ["webpage", "configs"],
             }
+        },
+        # Explicitly use Node.js for YouTube's current JavaScript challenges.
+        "js_runtimes": {
+            "node": {}
         },
     }
 
@@ -281,75 +286,92 @@ def is_video_ready_for_clipping(
     max_age_days: int = 30,
     **kwargs: Any,
 ) -> Tuple[bool, str]:
-    """Inspects video metadata via yt-dlp to ensure stream is finished, meets duration, and within 30-day backlog."""
+    """Inspect YouTube using the same ingestion path used for downloads.
+
+    Keeping readiness checks on ingestion.py avoids a second yt-dlp
+    configuration that can diverge from the known-working downloader.
+    """
     if "backlog_days" in kwargs:
         max_age_days = kwargs["backlog_days"]
+
     try:
-        ydl_opts: Dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["ios", "android", "mweb", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
-        }
-        if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
-            ydl_opts["cookiefile"] = COOKIE_FILE
+        ingestion = get_configured_ingestion(
+            url=video_url,
+            download_dir="downloads",
+            cookies_file=COOKIE_FILE if os.path.exists(COOKIE_FILE) else None,
+        )
 
-        # CRITICAL: Ensure format is NOT specified in metadata inspection queries
-        ydl_opts.pop("format", None)
+        info = ingestion.extract_metadata()
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                info = ydl.extract_info(video_url, download=False)
-            except Exception as e:
-                print(f"[Autopilot] Warning during metadata extraction for {video_url}: {e}")
-                return False, f"Could not extract video metadata: {e}"
+        if not info:
+            return False, "Could not extract video metadata"
 
-            if not info:
-                return False, "Could not extract video metadata"
+        is_live = bool(info.get("is_live", False))
+        live_status = str(info.get("live_status") or "")
 
-            is_live = bool(info.get("is_live", False))
-            live_status = str(info.get("live_status") or "")
-            if is_live or live_status == "is_live":
-                return False, "Video is currently live; waiting for stream broadcast to finish"
+        if is_live or live_status == "is_live":
+            return False, "Video is currently live; waiting for stream broadcast to finish"
 
-            duration = info.get("duration")
-            dur_seconds = float(duration) if duration is not None else 0.0
-            if dur_seconds < min_duration:
-                thresh_desc = "30-minute" if min_duration == 1800 else f"{int(min_duration / 60)}-minute"
-                dur_display = int(dur_seconds) if dur_seconds.is_integer() else dur_seconds
-                return False, f"Video duration ({dur_display}s / {dur_seconds/60:.1f}m) is less than the {thresh_desc} threshold"
+        duration = info.get("duration")
+        dur_seconds = float(duration) if duration is not None else 0.0
 
-            # 30-day stream backlog age check
-            if max_age_days and max_age_days > 0:
-                stream_dt = None
-                timestamp = info.get("timestamp") or info.get("release_timestamp")
-                if timestamp:
-                    try:
-                        stream_dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
-                    except Exception:
-                        pass
-                if not stream_dt and info.get("upload_date"):
-                    try:
-                        stream_dt = datetime.strptime(str(info["upload_date"]), "%Y%m%d").replace(tzinfo=timezone.utc)
-                    except Exception:
-                        pass
+        if dur_seconds < min_duration:
+            thresh_desc = (
+                "30-minute"
+                if min_duration == 1800
+                else f"{int(min_duration / 60)}-minute"
+            )
+            dur_display = int(dur_seconds) if dur_seconds.is_integer() else dur_seconds
+            return (
+                False,
+                f"Video duration ({dur_display}s / {dur_seconds/60:.1f}m) "
+                f"is less than the {thresh_desc} threshold",
+            )
 
-                if stream_dt:
-                    age_days = (datetime.now(timezone.utc) - stream_dt).total_seconds() / 86400.0
-                    if age_days > max_age_days:
-                        return False, f"Stream is older than {max_age_days}-day backlog window ({age_days:.1f} days old; streamed on {stream_dt.strftime('%Y-%m-%d')})"
+        # 30-day stream backlog age check.
+        if max_age_days and max_age_days > 0:
+            stream_dt = None
+            timestamp = info.get("timestamp") or info.get("release_timestamp")
 
-            # Accept completed streams where live_status == "was_live" or standard videos with duration >= min_duration
-            return True, "Ready"
+            if timestamp:
+                try:
+                    stream_dt = datetime.fromtimestamp(
+                        float(timestamp),
+                        tz=timezone.utc,
+                    )
+                except Exception:
+                    pass
+
+            if not stream_dt and info.get("upload_date"):
+                try:
+                    stream_dt = datetime.strptime(
+                        str(info["upload_date"]),
+                        "%Y%m%d",
+                    ).replace(tzinfo=timezone.utc)
+                except Exception:
+                    pass
+
+            if stream_dt:
+                age_days = (
+                    datetime.now(timezone.utc) - stream_dt
+                ).total_seconds() / 86400.0
+
+                if age_days > max_age_days:
+                    return (
+                        False,
+                        f"Stream is older than {max_age_days}-day backlog window "
+                        f"({age_days:.1f} days old; streamed on "
+                        f"{stream_dt.strftime('%Y-%m-%d')})",
+                    )
+
+        return True, "Ready"
+
     except Exception as e:
-        print(f"[Autopilot] Warning during readiness check: {e}")
-        return False, f"Readiness check failed: {e}"
+        print(
+            f"[Autopilot] Warning during metadata extraction "
+            f"for {video_url}: {e}"
+        )
+        return False, f"Could not extract video metadata: {e}"
 
 
 # ==============================================================================
