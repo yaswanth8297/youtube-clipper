@@ -538,11 +538,21 @@ def run_daily_autopilot(
             clip = candidates[idx] if idx < len(candidates) else {}
             rendered_items.append({"path": p, "clip": clip})
 
+    # Pre-Publish Quality Gate: ensure only visually validated Shorts reach publisher
+    approved_items = []
+    for item in rendered_items:
+        val = item.get("validation", {})
+        if val and not val.get("is_valid", True):
+            print(f"[Autopilot Quality Gate] Skipping Short '{item.get('path')}': Failed visual validation ({val.get('failure_reasons')})")
+            continue
+        approved_items.append(item)
+    rendered_items = approved_items
+
     if not rendered_items:
-        print("[Autopilot] No viral shorts were successfully rendered from this video.")
+        print("[Autopilot] No viral shorts passed visual validation from this video.")
         return {"status": "no_shorts_rendered", "published_shorts": []}
 
-    print(f"\n[Autopilot] {len(rendered_items)} Short(s) rendered successfully. Beginning publishing sequence...")
+    print(f"\n[Autopilot] {len(rendered_items)} Short(s) verified and approved for publishing. Beginning publishing sequence...")
 
     published_shorts = []
     if publish:

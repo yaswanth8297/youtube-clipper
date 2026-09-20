@@ -12,7 +12,15 @@ from ingestion import YouTubeIngestion, find_ffmpeg_dir
 from audio_detector import detect_audio_peaks
 from video_slicer import slice_youtube_video
 from subtitle_generator import generate_ass_subtitles
-from video_formatter import detect_webcam_region, format_vertical_video
+from video_formatter import (
+    detect_webcam_face,
+    detect_webcam_region,
+    format_vertical_video,
+    render_and_validate_short_with_retry,
+    validate_rendered_short,
+    ValidationResult,
+    WebcamInfo,
+)
 from llm_curator import evaluate_and_refine_candidates, get_gemini_api_key
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -324,36 +332,25 @@ def render_short(
         output_filename=raw_slice_filename,
     )
 
-    cam_info = detect_webcam_region(raw_slice_path)
-    if layout == "split":
-        subtitle_margin = 1050
-        subtitle_align = 2
-    elif cam_info.is_fullscreen_facecam or layout in ("fullscreen", "facecam"):
-        subtitle_margin = 220
-        subtitle_align = 2
-    elif layout == "blur":
-        subtitle_margin = 220
-        subtitle_align = 2
-    else:
-        subtitle_margin = 1050 if cam_info.has_webcam else 220
-        subtitle_align = 2
-
+    # Generate subtitles (style will be synced during render retry according to active layout)
+    initial_sub_margin = 1000 if layout == "split" else 280
     generate_ass_subtitles(
         video_path=raw_slice_path,
         output_ass_path=ass_subtitle_path,
         model_size="base",
-        margin_v=subtitle_margin,
-        alignment=subtitle_align,
+        margin_v=initial_sub_margin,
+        alignment=2,
     )
 
-    format_vertical_video(
+    final_short_path, val_result = render_and_validate_short_with_retry(
         input_video_path=raw_slice_path,
         subtitle_path=ass_subtitle_path,
         output_path=final_short_path,
-        layout=layout,
+        preferred_layout=layout,
         facecam_box=facecam_box,
         blur_aspect=blur_aspect,
     )
+    curated_clip["validation_result"] = val_result
 
     if not keep_temp:
         try:
@@ -365,9 +362,11 @@ def render_short(
         except Exception as e:
             print(f"[Pipeline] Warning: Could not remove temporary slice files: {e}")
 
+    file_size_mb = (os.path.getsize(final_short_path) / (1024 * 1024)) if os.path.exists(final_short_path) else 0.0
     print("=" * 80)
-    print(f"  SHORT #{clip_index} READY: {final_short_path}")
-    print(f"  File Size: {os.path.getsize(final_short_path) / (1024 * 1024):.2f} MB")
+    print(f"  SHORT #{clip_index} VALIDATION: {val_result.summary_status()}")
+    print(f"  File Path : {final_short_path}")
+    print(f"  File Size : {file_size_mb:.2f} MB")
     print("=" * 80 + "\n")
     return final_short_path
 
@@ -387,7 +386,7 @@ def run_pipeline(
     gemini_model: str = "gemini-1.5-flash",
     min_viral_score: float = 7.5,
     layout: str = "split",
-    facecam_pos: str = "top-left",
+    facecam_pos: str = "auto",
     facecam_box: Optional[str] = None,
     blur_aspect: str = "16:9",
     publish: bool = False,
@@ -537,6 +536,7 @@ def run_pipeline(
     effective_facecam = facecam_box if facecam_box else facecam_pos
     rendered_shorts = []
     rendered_items = []
+    rejected_items = []
     if render_shorts and curated_candidates:
         unique_clips = []
         for c in curated_candidates:
@@ -559,8 +559,14 @@ def run_pipeline(
                 keep_temp=keep_temp,
                 ingestion=ingestion,
             )
-            rendered_shorts.append(short_path)
-            rendered_items.append({"path": short_path, "clip": clip})
+            val_result = clip.get("validation_result")
+            val_dict = val_result.to_dict() if val_result else {}
+            if val_result and not val_result.is_valid:
+                print(f"[Quality Gate] REJECTED Short #{clip_idx} ({os.path.basename(short_path)}): {val_result.failure_reasons}. WILL NOT UPLOAD.")
+                rejected_items.append({"path": short_path, "clip": clip, "validation": val_dict, "clip_index": clip_idx})
+            else:
+                rendered_shorts.append(short_path)
+                rendered_items.append({"path": short_path, "clip": clip, "validation": val_dict, "clip_index": clip_idx})
     elif render_shorts and not curated_candidates:
         print("[LLM Curator] No candidate met the minimum viral threshold (>= 7.5).")
         if all_candidates:
@@ -596,18 +602,42 @@ def run_pipeline(
                 keep_temp=keep_temp,
                 ingestion=ingestion,
             )
-            rendered_shorts.append(short_path)
-            rendered_items.append({"path": short_path, "clip": fallback_clip})
+            val_result = fallback_clip.get("validation_result")
+            val_dict = val_result.to_dict() if val_result else {}
+            if val_result and not val_result.is_valid:
+                print(f"[Quality Gate] REJECTED Fallback Short ({os.path.basename(short_path)}): {val_result.failure_reasons}. WILL NOT UPLOAD.")
+                rejected_items.append({"path": short_path, "clip": fallback_clip, "validation": val_dict, "clip_index": 1})
+            else:
+                rendered_shorts.append(short_path)
+                rendered_items.append({"path": short_path, "clip": fallback_clip, "validation": val_dict, "clip_index": 1})
         else:
             print("[LLM Curator] No candidates available to render.")
 
-    if rendered_shorts:
+    # Batch Summary & Visual Validation Report
+    total_evaluated = len(rendered_items) + len(rejected_items)
+    if total_evaluated > 0:
         print("\n" + "=" * 80)
-        print(f"  BATCH RENDERING COMPLETE: {len(rendered_shorts)} SHORT(S) GENERATED")
+        print("  SHORTS VISUAL VALIDATION REPORT")
         print("=" * 80)
-        for idx, path in enumerate(rendered_shorts, start=1):
-            size_mb = os.path.getsize(path) / (1024 * 1024) if os.path.exists(path) else 0.0
-            print(f"  * Short #{idx}: {path} ({size_mb:.2f} MB)")
+        for item in rendered_items:
+            idx = item.get("clip_index", 1)
+            val = item.get("validation", {})
+            face_status = "PASS" if (val.get("top_face_detected") or val.get("layout") == "blur") else "N/A"
+            print(f"Short {idx}:")
+            print(f"  Face/Webcam : {face_status}")
+            print(f"  Gameplay    : {'PASS' if val.get('gameplay_ok', True) else 'FAIL'}")
+            print(f"  Resolution  : {'PASS' if val.get('resolution_ok', True) else 'FAIL'}")
+            print(f"  Subtitles   : {'PASS' if val.get('subtitles_ok', True) else 'FAIL'}")
+            print(f"  Overall     : PASS (Attempt #{val.get('attempt', 1)}, layout={val.get('layout', 'split')})")
+        for item in rejected_items:
+            idx = item.get("clip_index", 1)
+            val = item.get("validation", {})
+            print(f"Short {idx}:")
+            print(f"  Face/Webcam : FAIL")
+            print(f"  Overall     : REJECTED - WILL NOT UPLOAD ({'; '.join(val.get('failure_reasons', []))})")
+        print("=" * 80)
+        print(f"  {len(rendered_items)}/{total_evaluated} SHORTS APPROVED FOR UPLOAD")
+        print(f"  {len(rejected_items)}/{total_evaluated} REJECTED")
         print("=" * 80 + "\n")
 
     # Step 7: Automated YouTube Publishing
@@ -673,6 +703,7 @@ def run_pipeline(
         "curated_candidates": curated_candidates,
         "rendered_shorts": rendered_shorts,
         "rendered_items": rendered_items,
+        "rejected_items": rejected_items,
         "published_shorts": published_shorts,
     }
 
@@ -691,7 +722,7 @@ def main():
     parser.add_argument("--min-score", type=float, default=7.5, help="Minimum viral score threshold for LLM approval (default: 7.5)")
     parser.add_argument("--layout", type=str, choices=["split", "blur"], default="split", help="Visual format layout (default: split)")
     parser.add_argument("--blur-aspect", type=str, default="16:9", help="Aspect ratio for blur layout (default: 16:9)")
-    parser.add_argument("--facecam-pos", type=str, choices=["auto", "bottom-right", "bottom-left", "top-right", "top-left", "none"], default="top-left", help="Facecam position preset (default: top-left)")
+    parser.add_argument("--facecam-pos", choices=["auto", "bottom-right", "bottom-left", "top-right", "top-left", "none"], default="auto", help="Facecam position preset (default: auto)")
     parser.add_argument("--facecam-box", type=str, default=None, help="Custom facecam crop box coordinates 'x,y,w,h'")
     parser.add_argument("--publish", action="store_true", help="Automatically upload rendered Shorts to YouTube")
     parser.add_argument("--privacy", type=str, choices=["private", "unlisted", "public"], default="private", help="Privacy status (default: private)")

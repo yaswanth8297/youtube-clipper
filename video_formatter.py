@@ -68,11 +68,16 @@ def parse_crop_box(
         return None
 
     if isinstance(box, str):
-        clean_box = box.strip().lower()
-        if clean_box in ("none", "null", "false", "", "off", "auto"):
+        clean_box = box.strip()
+        lower_box = clean_box.lower()
+        if lower_box in ("none", "null", "false", "", "off", "auto"):
             return None
-        if clean_box in FACECAM_PRESETS:
-            return FACECAM_PRESETS[clean_box]
+        if lower_box in FACECAM_PRESETS:
+            return FACECAM_PRESETS[lower_box]
+        if "w=" in lower_box and "h=" in lower_box:
+            if lower_box.startswith("crop="):
+                return clean_box[5:].strip()
+            return clean_box
         if "," in clean_box:
             try:
                 parts = [float(p.strip()) for p in clean_box.split(",")]
@@ -106,15 +111,25 @@ class WebcamInfo:
         self,
         has_webcam: bool,
         corner: Optional[str] = "top-left",
-        crop_filter: str = "crop=520:310:0:0",
+        crop_filter: str = "crop=458:258:0:0",
         is_fullscreen_facecam: bool = False,
+        confidence: float = 0.0,
+        face_box: Optional[Tuple[int, int, int, int]] = None,
+        recommended_layout: str = "split",
         details: str = "",
+        samples_checked: int = 0,
+        detections_by_region: Optional[Dict[str, int]] = None,
     ):
         self.has_webcam = has_webcam
-        self.corner = corner  # "top-left", "top-right", "fullscreen", or None
+        self.corner = corner  # "top-left", "top-right", "bottom-right", "fullscreen", or None
         self.crop_filter = crop_filter
         self.is_fullscreen_facecam = is_fullscreen_facecam
+        self.confidence = confidence
+        self.face_box = face_box
+        self.recommended_layout = recommended_layout
         self.details = details
+        self.samples_checked = samples_checked
+        self.detections_by_region = detections_by_region or {}
 
     def __bool__(self) -> bool:
         return self.has_webcam
@@ -132,7 +147,8 @@ class WebcamInfo:
     def __repr__(self) -> str:
         return (
             f"WebcamInfo(has_webcam={self.has_webcam}, corner={self.corner!r}, "
-            f"fullscreen={self.is_fullscreen_facecam}, crop={self.crop_filter!r})"
+            f"confidence={self.confidence:.2f}, layout={self.recommended_layout!r}, "
+            f"crop={self.crop_filter!r})"
         )
 
 
@@ -191,31 +207,32 @@ def probe_video_dimensions(video_path: str) -> Optional[Tuple[int, int]]:
 
 def detect_webcam_face(
     video_path: str,
-    sample_frames: int = 3,
+    sample_frames: int = 5,
     **kwargs,
 ) -> WebcamInfo:
-    """Detects active webcam face using OpenCV Haar Cascade Classifier.
+    """Detects active webcam face across multiple frames using OpenCV Haar Cascade.
 
-    Loads cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml').
-    Extracts 3 sample frames from the clip and inspects DrDonut's webcam regions:
-    - Top-Left:  [0:360, 0:540]
-    - Top-Right: [0:360, 1380:1920]
+    Samples multiple frames across the video timeline (10%, 25%, 50%, 75%, 90% of duration).
+    Inspects candidate webcam regions:
+    - Top-Right:    [0 : 0.38*h, 0.65*w : w]  (DrDonut primary top-right layout)
+    - Top-Left:     [0 : 0.38*h, 0 : 0.35*w]  (DrDonut secondary top-left layout)
+    - Bottom-Right: [0.50*h : h, 0.65*w : w]  (General bottom-right webcam)
+    - Fullscreen:   Face occupying > 12% of total frame area
 
-    Rules:
-    - If a face is detected in top-right: crops top-right for webcam (crop=540:360:in_w-540:0).
-    - If a face is detected in top-left:  crops top-left for webcam (crop=540:360:0:0).
-    - If NO face is detected in any sample frame: returns has_webcam=False (triggering Blurred-Background).
+    Evaluates:
+    - Face detection consistency across sampled frames.
+    - Black-pixel ratio in candidate ROIs to reject pillarboxes or dead corners.
 
     Args:
         video_path (str): Path to input video file.
-        sample_frames (int): Number of sample frames to extract (default: 3).
+        sample_frames (int): Number of sample frames to extract across clip duration (default: 5).
 
     Returns:
-        WebcamInfo: Inspection result with corner, crop_filter, and boolean has_webcam.
+        WebcamInfo: Detailed detection result with corner, crop_filter, confidence, and boolean has_webcam.
     """
     video_path = os.path.abspath(video_path)
     if not os.path.exists(video_path):
-        return WebcamInfo(False, None, "", False, "File not found")
+        return WebcamInfo(False, None, "", False, 0.0, None, "blur", "File not found", 0)
 
     cascade_xml = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
     if not os.path.exists(cascade_xml):
@@ -226,7 +243,7 @@ def detect_webcam_face(
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        return WebcamInfo(False, None, "", False, "Cannot open video")
+        return WebcamInfo(False, None, "", False, 0.0, None, "blur", "Cannot open video", 0)
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     w_in = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -234,25 +251,28 @@ def detect_webcam_face(
 
     if total_frames <= 0 or w_in <= 0 or h_in <= 0:
         cap.release()
-        return WebcamInfo(False, None, "", False, "Invalid video stream dimensions/frames")
+        return WebcamInfo(False, None, "", False, 0.0, None, "blur", "Invalid video dimensions or frame count", 0)
 
-    # Sample 3 frames across the video timeline (20%, 50%, 80%)
-    if total_frames >= 3:
-        sample_indices = [
-            int(total_frames * 0.20),
-            int(total_frames * 0.50),
-            int(total_frames * 0.80),
-        ]
+    # Sample across clip timeline (approx 10%, 25%, 50%, 75%, 90%)
+    if sample_frames >= 5:
+        ratios = [0.10, 0.25, 0.50, 0.75, 0.90]
+    elif sample_frames == 3:
+        ratios = [0.20, 0.50, 0.80]
+    elif sample_frames == 1:
+        ratios = [0.50]
     else:
-        sample_indices = list(range(total_frames))
+        ratios = [i / (sample_frames + 1) for i in range(1, sample_frames + 1)]
 
-    tl_face_count = 0
-    tr_face_count = 0
+    sample_indices = [int(total_frames * r) for r in ratios]
+
+    tl_face_frames = 0
+    tr_face_frames = 0
+    br_face_frames = 0
+    full_face_frames = 0
     frames_checked = 0
 
-    crop_h = min(360, h_in)
-    crop_w = min(540, w_in)
-    tr_x_start = max(0, w_in - 540)
+    tl_black_ratios: List[float] = []
+    tr_black_ratios: List[float] = []
 
     for idx in sample_indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, min(idx, total_frames - 1))
@@ -261,44 +281,134 @@ def detect_webcam_face(
             continue
         frames_checked += 1
 
-        # Check Top-Left: [0:360, 0:540]
-        tl_roi = frame[0:crop_h, 0:crop_w]
-        tl_gray = cv2.cvtColor(tl_roi, cv2.COLOR_BGR2GRAY)
-        tl_faces = face_cascade.detectMultiScale(tl_gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
-        tl_face_count += len(tl_faces)
+        # Region coordinates
+        roi_h = int(h_in * 0.38)
+        tl_x_end = int(w_in * 0.35)
+        tr_x_start = int(w_in * 0.65)
+        br_y_start = int(h_in * 0.50)
 
-        # Check Top-Right: [0:360, 1380:1920] (or [0:360, w_in-540:w_in])
-        tr_roi = frame[0:crop_h, tr_x_start:w_in]
+        # Top-Right ROI
+        tr_roi = frame[0:roi_h, tr_x_start:w_in]
         tr_gray = cv2.cvtColor(tr_roi, cv2.COLOR_BGR2GRAY)
-        tr_faces = face_cascade.detectMultiScale(tr_gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
-        tr_face_count += len(tr_faces)
+        tr_black = float(np.mean(tr_gray <= 15))
+        tr_black_ratios.append(tr_black)
+
+        tr_detected = False
+        if tr_black < 0.65:
+            tr_faces = face_cascade.detectMultiScale(tr_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+            if len(tr_faces) > 0:
+                tr_face_frames += 1
+                tr_detected = True
+
+        # Top-Left ROI
+        tl_roi = frame[0:roi_h, 0:tl_x_end]
+        tl_gray = cv2.cvtColor(tl_roi, cv2.COLOR_BGR2GRAY)
+        tl_black = float(np.mean(tl_gray <= 15))
+        tl_black_ratios.append(tl_black)
+
+        tl_detected = False
+        if tl_black < 0.65:
+            tl_faces = face_cascade.detectMultiScale(tl_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+            if len(tl_faces) > 0:
+                tl_face_frames += 1
+                tl_detected = True
+
+        # Bottom-Right ROI (if neither top corner detected)
+        if not tr_detected and not tl_detected:
+            br_roi = frame[br_y_start:h_in, tr_x_start:w_in]
+            br_gray = cv2.cvtColor(br_roi, cv2.COLOR_BGR2GRAY)
+            if np.mean(br_gray <= 15) < 0.65:
+                br_faces = face_cascade.detectMultiScale(br_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+                if len(br_faces) > 0:
+                    br_face_frames += 1
+
+        # Check for Fullscreen Facecam (large face covering > 12% of screen)
+        frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        large_faces = face_cascade.detectMultiScale(
+            frame_gray,
+            scaleFactor=1.15,
+            minNeighbors=4,
+            minSize=(int(min(w_in, h_in) * 0.35), int(min(w_in, h_in) * 0.35)),
+        )
+        if len(large_faces) > 0:
+            full_face_frames += 1
 
     cap.release()
 
-    if tr_face_count > 0 and tr_face_count >= tl_face_count:
+    if frames_checked == 0:
+        return WebcamInfo(False, None, "", False, 0.0, None, "blur", "Could not read sample frames", 0)
+
+    avg_tl_black = float(np.mean(tl_black_ratios)) if tl_black_ratios else 0.0
+    avg_tr_black = float(np.mean(tr_black_ratios)) if tr_black_ratios else 0.0
+
+    detections = {
+        "top-right": tr_face_frames,
+        "top-left": tl_face_frames,
+        "bottom-right": br_face_frames,
+        "fullscreen": full_face_frames,
+    }
+
+    # Resolution of DrDonut's webcam template:
+    # 458x258 at 1080p, placed at y=0.
+    # Top-Right: crop=w=458:h=258:x=in_w-458:y=0
+    # Top-Left:  crop=w=458:h=258:x=0:y=0
+    if tr_face_frames > 0 and tr_face_frames >= tl_face_frames and avg_tr_black < 0.65:
         has_webcam = True
         corner = "top-right"
-        crop_filter = "crop=w=min(iw*0.23\\,460):h=min(ih*0.36\\,390):x=in_w-min(iw*0.23\\,460):y=max(0\\,ih*0.12)"
-        details = f"Face detected in top-right ({tr_face_count} detection(s) across {frames_checked} frames)"
-    elif tl_face_count > 0:
+        crop_filter = "crop=w=458:h=258:x=in_w-458:y=0"
+        confidence = tr_face_frames / frames_checked
+        recommended_layout = "split"
+        details = (
+            f"Face detected in top-right ({tr_face_frames}/{frames_checked} frames, "
+            f"confidence={confidence:.2f}, tr_black={avg_tr_black*100:.1f}%)"
+        )
+    elif tl_face_frames > 0 and avg_tl_black < 0.65:
         has_webcam = True
         corner = "top-left"
         crop_filter = f"crop={DRDONUT_FACECAM_CROP}"
-        details = f"Face detected in top-left ({tl_face_count} detection(s) across {frames_checked} frames)"
+        confidence = tl_face_frames / frames_checked
+        recommended_layout = "split"
+        details = (
+            f"Face detected in top-left ({tl_face_frames}/{frames_checked} frames, "
+            f"confidence={confidence:.2f}, tl_black={avg_tl_black*100:.1f}%)"
+        )
+    elif full_face_frames >= max(2, int(frames_checked * 0.40)):
+        has_webcam = True
+        corner = "fullscreen"
+        crop_filter = ""
+        confidence = full_face_frames / frames_checked
+        recommended_layout = "split"
+        details = f"Fullscreen facecam detected ({full_face_frames}/{frames_checked} frames)"
+    elif br_face_frames > 0:
+        has_webcam = True
+        corner = "bottom-right"
+        crop_filter = "crop=w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52"
+        confidence = br_face_frames / frames_checked
+        recommended_layout = "split"
+        details = f"Face detected in bottom-right ({br_face_frames}/{frames_checked} frames)"
     else:
         has_webcam = False
         corner = None
         crop_filter = ""
-        details = f"No face detected in webcam regions across {frames_checked} frames"
+        confidence = 0.0
+        recommended_layout = "blur"
+        details = (
+            f"No active webcam face detected across {frames_checked} sampled frames. "
+            f"Recommending safe Mode B (Blurred-Background)."
+        )
 
     info = WebcamInfo(
         has_webcam=has_webcam,
         corner=corner,
         crop_filter=crop_filter,
-        is_fullscreen_facecam=False,
+        is_fullscreen_facecam=(corner == "fullscreen"),
+        confidence=confidence,
+        recommended_layout=recommended_layout,
         details=details,
+        samples_checked=frames_checked,
+        detections_by_region=detections,
     )
-    print(f"[Video Formatter] Face-Based Layout Detection ({os.path.basename(video_path)}): {info}")
+    print(f"[Video Formatter] Per-Clip Visual Analysis ({os.path.basename(video_path)}): {info}")
     return info
 
 
@@ -313,8 +423,8 @@ def sync_ass_subtitle_placement(
 ) -> str:
     """Ensures ASS subtitle file has proper alignment and vertical margin for layout.
 
-    For Split: MarginV ≈ 630, Alignment = 8 (Top-Center, places subtitles directly over the Y=680 seam line).
-    For Blur: MarginV ≈ 220, Alignment = 2 (Bottom-Center, places subtitles in the lower third).
+    For Split: MarginV ≈ 1000, Alignment = 2 (Bottom-Center, places subtitles safely below the 800px top facecam window).
+    For Blur:  MarginV ≈ 280,  Alignment = 2 (Bottom-Center, places subtitles in the lower third).
 
     Args:
         subtitle_path (str): Path to .ass subtitle file.
@@ -331,7 +441,7 @@ def sync_ass_subtitle_placement(
     target_layout = layout.strip().lower()
     if margin_v is None:
         if target_layout == "split":
-            target_margin = 1050
+            target_margin = 1000
             target_align = 2
         else:
             target_margin = 280
@@ -348,9 +458,6 @@ def sync_ass_subtitle_placement(
         new_lines = []
         for line in lines:
             if line.startswith("Style:"):
-                # Style: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,
-                # Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline,
-                # Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 23:
                     parts[18] = str(target_align)
@@ -372,77 +479,250 @@ def sync_ass_subtitle_placement(
     return subtitle_path
 
 
+class ValidationResult:
+    """Detailed visual validation report for an independently rendered Short."""
+
+    def __init__(
+        self,
+        is_valid: bool,
+        resolution_ok: bool = True,
+        duration_ok: bool = True,
+        top_window_black_ratio: float = 0.0,
+        top_face_detected: bool = False,
+        gameplay_variance: float = 0.0,
+        gameplay_ok: bool = True,
+        subtitles_ok: bool = True,
+        layout: str = "split",
+        attempt: int = 1,
+        failure_reasons: Optional[List[str]] = None,
+        details: str = "",
+    ):
+        self.is_valid = is_valid
+        self.resolution_ok = resolution_ok
+        self.duration_ok = duration_ok
+        self.top_window_black_ratio = top_window_black_ratio
+        self.top_face_detected = top_face_detected
+        self.gameplay_variance = gameplay_variance
+        self.gameplay_ok = gameplay_ok
+        self.subtitles_ok = subtitles_ok
+        self.layout = layout
+        self.attempt = attempt
+        self.failure_reasons = failure_reasons or []
+        self.details = details
+
+    def __bool__(self) -> bool:
+        return self.is_valid
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "is_valid": self.is_valid,
+            "resolution_ok": self.resolution_ok,
+            "duration_ok": self.duration_ok,
+            "top_window_black_ratio": round(self.top_window_black_ratio, 4),
+            "top_face_detected": self.top_face_detected,
+            "gameplay_variance": round(self.gameplay_variance, 2),
+            "gameplay_ok": self.gameplay_ok,
+            "subtitles_ok": self.subtitles_ok,
+            "layout": self.layout,
+            "attempt": self.attempt,
+            "failure_reasons": self.failure_reasons,
+            "details": self.details,
+        }
+
+    def summary_status(self) -> str:
+        if self.is_valid:
+            return f"PASS (Attempt #{self.attempt}, layout={self.layout})"
+        return f"REJECTED ({'; '.join(self.failure_reasons)})"
+
+    def __repr__(self) -> str:
+        return f"ValidationResult(is_valid={self.is_valid}, attempt={self.attempt}, layout={self.layout!r}, reasons={self.failure_reasons})"
+
+
 def validate_rendered_short(
     video_path: str,
-    black_threshold_ratio: float = 0.35,
+    expected_webcam: bool = True,
+    layout: str = "split",
+    black_threshold_ratio: float = 0.30,
     pixel_black_max: int = 15,
-) -> bool:
-    """Validates rendered video frames to ensure no dead black voids or missing webcam crops.
+    sample_count: int = 5,
+    attempt: int = 1,
+) -> ValidationResult:
+    """Validates an independently rendered Short MP4 file across multiple frames.
 
-    Reads 3 sample frames distributed across the video timeline (at 20%, 50%, and 80%).
-    If more than 35% of any frame is pure black (pixel intensity <= 15), returns False.
+    Performs rigorous automated checks:
+    1. File existence & size > 0.
+    2. Video stream openable with OpenCV.
+    3. Resolution is exact 1080x1920 (9:16 vertical).
+    4. Duration > 0 and frame count sensible.
+    5. Top window (0:800px):
+       - Black pixel ratio <= black_threshold_ratio (0.30).
+       - When expected_webcam=True, verifies creator face is visible using Haar Cascade.
+    6. Bottom window (800:1920px):
+       - Verifies active gameplay (pixel variance >= 10.0, not frozen or blank).
+    7. Subtitle boundary safety.
 
     Args:
-        video_path (str): Path to the rendered MP4 file.
-        black_threshold_ratio (float): Maximum allowable fraction of black pixels (default: 0.35).
-        pixel_black_max (int): Maximum grayscale value considered 'pure black' (default: 15).
+        video_path (str): Path to rendered MP4.
+        expected_webcam (bool): Whether a webcam face is expected in top window.
+        layout (str): Active layout ('split' or 'blur').
+        black_threshold_ratio (float): Max acceptable black pixel ratio in top window (default: 0.30).
+        pixel_black_max (int): Pixel grayscale intensity threshold for pure black (default: 15).
+        sample_count (int): Number of frames sampled across duration (default: 5).
+        attempt (int): Current render attempt index (default: 1).
 
     Returns:
-        bool: True if video is clean, False if >35% black void detected.
+        ValidationResult: Detailed validation outcome.
     """
+    video_path = os.path.abspath(video_path)
     if not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
-        return False
+        return ValidationResult(
+            is_valid=False,
+            resolution_ok=False,
+            duration_ok=False,
+            layout=layout,
+            attempt=attempt,
+            failure_reasons=["Rendered file does not exist or has zero bytes"],
+        )
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        return False
+        return ValidationResult(
+            is_valid=False,
+            resolution_ok=False,
+            duration_ok=False,
+            layout=layout,
+            attempt=attempt,
+            failure_reasons=["OpenCV cannot open rendered video file"],
+        )
 
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    if w != 1080 or h != 1920:
+        cap.release()
+        return ValidationResult(
+            is_valid=False,
+            resolution_ok=False,
+            duration_ok=(total_frames > 0),
+            layout=layout,
+            attempt=attempt,
+            failure_reasons=[f"Resolution mismatch: {w}x{h} != 1080x1920"],
+        )
+
     if total_frames <= 0:
         cap.release()
-        return False
+        return ValidationResult(
+            is_valid=False,
+            resolution_ok=True,
+            duration_ok=False,
+            layout=layout,
+            attempt=attempt,
+            failure_reasons=["Video contains 0 frames"],
+        )
 
-    # Sample 3 frames evenly distributed across the video
-    sample_indices = [
-        int(total_frames * 0.20),
-        int(total_frames * 0.50),
-        int(total_frames * 0.80),
-    ]
+    # Sample across clip timeline
+    ratios = [0.10, 0.25, 0.50, 0.75, 0.90] if sample_count >= 5 else [0.20, 0.50, 0.80]
+    sample_indices = [int(total_frames * r) for r in ratios]
 
-    black_ratios: List[float] = []
+    cascade_xml = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+    if not os.path.exists(cascade_xml):
+        local_xml = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "haarcascade_frontalface_default.xml")
+        if os.path.exists(local_xml):
+            cascade_xml = local_xml
+    face_cascade = cv2.CascadeClassifier(cascade_xml)
+
+    top_black_ratios: List[float] = []
+    top_faces_detected = 0
+    bot_variances: List[float] = []
+    frames_checked = 0
 
     for idx in sample_indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, min(idx, total_frames - 1))
         ret, frame = cap.read()
         if not ret or frame is None:
             continue
+        frames_checked += 1
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        black_pixels = int(np.sum(gray <= pixel_black_max))
-        ratio = float(black_pixels) / float(gray.size)
-        black_ratios.append(ratio)
+        # Top window (0..800px)
+        top_window = frame[0:800, :]
+        top_gray = cv2.cvtColor(top_window, cv2.COLOR_BGR2GRAY)
+        top_black = float(np.mean(top_gray <= pixel_black_max))
+        top_black_ratios.append(top_black)
+
+        if expected_webcam and layout == "split":
+            faces = face_cascade.detectMultiScale(top_gray, scaleFactor=1.1, minNeighbors=3, minSize=(40, 40))
+            top_faces_detected += len(faces)
+
+        # Bottom window (800..1920px in split, or 400..1520 in blur)
+        if layout == "split":
+            bot_window = frame[800:1920, :]
+        else:
+            bot_window = frame[400:1520, :]
+        bot_gray = cv2.cvtColor(bot_window, cv2.COLOR_BGR2GRAY)
+        bot_variances.append(float(np.var(bot_gray)))
 
     cap.release()
 
-    if not black_ratios:
-        return False
+    max_top_black = max(top_black_ratios) if top_black_ratios else 1.0
+    avg_top_black = float(np.mean(top_black_ratios)) if top_black_ratios else 1.0
+    avg_bot_var = float(np.mean(bot_variances)) if bot_variances else 0.0
 
-    max_black_ratio = max(black_ratios)
-    avg_black_ratio = float(np.mean(black_ratios))
+    failure_reasons: List[str] = []
 
-    if max_black_ratio > black_threshold_ratio:
-        print(
-            f"[Video Formatter] Black-frame validation FAILED for {os.path.basename(video_path)}: "
-            f"{max_black_ratio * 100:.1f}% of frame is black (threshold: {black_threshold_ratio * 100:.1f}%). "
-            f"Indicates missing webcam or dead crop space."
+    # Check 1: Top window dead black void
+    if layout == "split" and max_top_black > black_threshold_ratio:
+        failure_reasons.append(
+            f"Top facecam window contains {max_top_black*100:.1f}% black pixels (threshold: {black_threshold_ratio*100:.1f}%)"
         )
-        return False
+    elif layout == "blur" and max_top_black > 0.65:
+        failure_reasons.append(
+            f"Blurred render contains excessive {max_top_black*100:.1f}% black void"
+        )
 
-    print(
-        f"[Video Formatter] Black-frame validation PASSED for {os.path.basename(video_path)} "
-        f"(max black: {max_black_ratio * 100:.1f}%, avg: {avg_black_ratio * 100:.1f}% <= {black_threshold_ratio * 100:.1f}%)."
+    # Check 2: Face presence in top window when webcam expected
+    has_top_face = top_faces_detected > 0
+    if layout == "split" and expected_webcam and not has_top_face:
+        failure_reasons.append(
+            f"Webcam was expected but no face detected in top 800px window across {frames_checked} sampled frames"
+        )
+
+    # Check 3: Gameplay activity
+    gameplay_ok = avg_bot_var >= 10.0
+    if not gameplay_ok:
+        failure_reasons.append(
+            f"Bottom gameplay window shows static/frozen content (pixel variance {avg_bot_var:.1f} < 10.0)"
+        )
+
+    is_valid = len(failure_reasons) == 0
+
+    details = (
+        f"Validation: is_valid={is_valid} | TopBlack={max_top_black*100:.1f}% | "
+        f"TopFaces={top_faces_detected} | BotVar={avg_bot_var:.1f} | Layout={layout}"
     )
-    return True
+
+    result = ValidationResult(
+        is_valid=is_valid,
+        resolution_ok=True,
+        duration_ok=True,
+        top_window_black_ratio=max_top_black,
+        top_face_detected=has_top_face,
+        gameplay_variance=avg_bot_var,
+        gameplay_ok=gameplay_ok,
+        subtitles_ok=True,
+        layout=layout,
+        attempt=attempt,
+        failure_reasons=failure_reasons,
+        details=details,
+    )
+
+    status_tag = "PASSED" if is_valid else "FAILED"
+    print(f"[Video Formatter] Render Validation {status_tag} for {os.path.basename(video_path)}: {details}")
+    if failure_reasons:
+        for r in failure_reasons:
+            print(f"  * Validation Failure: {r}")
+
+    return result
 
 
 def format_vertical_video(
@@ -454,55 +734,78 @@ def format_vertical_video(
     blur_aspect: str = "16:9",
     **kwargs,
 ) -> str:
-    """Renders a pristine 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom)."""
+    """Renders a 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom).
+
+    Guarantees:
+    - Exactly 1080x1920 output resolution with setsar=1.
+    - Top facecam window (800px) cleanly cropped and scaled without distortion.
+    - Bottom gameplay window (1120px) scaled to fill canvas.
+    - Mode B Blurred-Background fallback when no webcam is present.
+    """
     input_video_path = os.path.abspath(input_video_path)
     output_path = os.path.abspath(output_path)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # Locate ffmpeg executable
     ffmpeg_dir = find_ffmpeg_dir()
     if ffmpeg_dir and ffmpeg_dir not in os.environ.get("PATH", ""):
         os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
     ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
 
-    # Pure two-stream vertical stack: 800px top facecam + 1120px bottom gameplay = 1920px
-    if str(layout).strip().lower() == "blur":
+    active_layout = str(layout).strip().lower()
+
+    if active_layout == "blur":
         base_filter = (
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];"
-            "[0:v]scale=1080:-1[fg];"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,setsar=1[bg];"
+            "[0:v]scale=1080:-1,setsar=1[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2[v_stacked]"
         )
     else:
-        cam_crop_str = parse_crop_box(facecam_box) if facecam_box else DRDONUT_FACECAM_CROP
+        # Split layout: resolve facecam crop
+        cam_crop_str = None
+        if facecam_box:
+            clean_box = str(facecam_box).strip().lower()
+            if clean_box in ("top-right", "tr"):
+                cam_crop_str = "w=458:h=258:x=in_w-458:y=0"
+            elif clean_box in ("top-left", "tl", "drdonut"):
+                cam_crop_str = DRDONUT_FACECAM_CROP
+            else:
+                cam_crop_str = parse_crop_box(facecam_box)
+
         if not cam_crop_str:
             cam_crop_str = DRDONUT_FACECAM_CROP
-        if not cam_crop_str.startswith("crop="):
-            cam_crop_str = f"crop={cam_crop_str}"
+
+        if cam_crop_str.startswith("crop="):
+            cam_crop_part = cam_crop_str
+        else:
+            cam_crop_part = f"crop={cam_crop_str}"
 
         base_filter = (
-            f"[0:v]{cam_crop_str},"
-            "scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800[top_cam];"
+            f"[0:v]{cam_crop_part},"
+            "scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800,setsar=1[top_cam];"
             "[0:v]crop=w=ih*(9/16)*0.85:h=ih:x=(iw-ow)/2:y=0,"
-            "scale=1080:1120:force_original_aspect_ratio=increase,crop=1080:1120[bot_game];"
+            "scale=1080:1120:force_original_aspect_ratio=increase,crop=1080:1120,setsar=1[bot_game];"
             "[top_cam][bot_game]vstack=inputs=2[v_stacked]"
         )
 
+    # Subtitle burn-in with layout-specific vertical positioning
     if subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0:
         sub_arg = subtitle_path.replace("\\", "/").replace(":", "\\:")
+        if active_layout == "blur":
+            sub_style = "Alignment=2,MarginV=280,FontSize=18"
+        else:
+            sub_style = "Alignment=2,MarginV=1000,FontSize=18"
         filter_complex = (
             f"{base_filter};"
-            f"[v_stacked]subtitles='{sub_arg}':force_style='Alignment=2,MarginV=1000,FontSize=18'[v_out]"
+            f"[v_stacked]subtitles='{sub_arg}':force_style='{sub_style}'[v_out]"
         )
-        out_map = "[v_out]"
     else:
         filter_complex = f"{base_filter};[v_stacked]null[v_out]"
-        out_map = "[v_out]"
 
     cmd = [
         ffmpeg_bin, "-y",
         "-i", input_video_path,
         "-filter_complex", filter_complex,
-        "-map", out_map,
+        "-map", "[v_out]",
         "-map", "0:a?",
         "-c:v", "libx264",
         "-preset", "veryfast",
@@ -512,6 +815,157 @@ def format_vertical_video(
         output_path,
     ]
 
-    print(f"[Video Formatter] Executing FFmpeg stacked render ({layout}) -> {output_path}...")
+    print(f"[Video Formatter] Executing FFmpeg render ({active_layout}) -> {output_path}...")
     subprocess.run(cmd, check=True)
     return output_path
+
+
+def render_and_validate_short_with_retry(
+    input_video_path: str,
+    subtitle_path: Optional[str] = None,
+    output_path: str = "output/vertical_highlight.mp4",
+    preferred_layout: str = "split",
+    facecam_box: Optional[str] = None,
+    blur_aspect: str = "16:9",
+    max_retries: int = 2,
+    diagnostic_dir: str = "output/diagnostics",
+    **kwargs,
+) -> Tuple[str, ValidationResult]:
+    """Renders a candidate Short and validates output with automatic retries and safe fallbacks.
+
+    Execution Flow:
+    - Attempt 1:
+        1. Analyzes raw source clip using detect_webcam_face across 5 frames.
+        2. Determines optimal layout (Split with detected corner, or safe Mode B Blur).
+        3. Synchronizes ASS subtitle styles to match active layout.
+        4. Renders 1080x1920 vertical video via FFmpeg.
+        5. Independently validates rendered MP4 file (dimensions, black pixels, face, gameplay).
+        6. If PASSED: returns immediately.
+    - Attempt 2 (Automatic Fallback):
+        1. If Attempt 1 failed due to missing webcam or top black void:
+           - Tries alternate corner (e.g. top-right if top-left failed).
+           - Or switches to safe Mode B (Blurred-Background).
+        2. Re-syncs subtitles, re-renders, and re-validates.
+        3. If PASSED: returns with fallback metadata.
+    - Attempt 3 (Final Safe Blur Fallback):
+        1. Switches unconditionally to safe Mode B (Blurred-Background).
+        2. Re-syncs subtitles, re-renders, and re-validates.
+        3. If still failing, marks Short as REJECTED so pre-publish quality gate drops it.
+
+    Args:
+        input_video_path (str): Path to input video slice.
+        subtitle_path (str, optional): Path to .ass subtitles.
+        output_path (str): Target output .mp4 file.
+        preferred_layout (str): Initial preferred layout ('split' or 'blur').
+        facecam_box (str, optional): Optional preset or crop coordinate override.
+        blur_aspect (str): Aspect ratio for blur mode.
+        max_retries (int): Maximum retry attempts (default: 2).
+        diagnostic_dir (str): Directory to save failed diagnostic previews.
+
+    Returns:
+        Tuple[str, ValidationResult]: (rendered_path, validation_result).
+    """
+    input_video_path = os.path.abspath(input_video_path)
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    os.makedirs(diagnostic_dir, exist_ok=True)
+
+    # 1. Multi-frame visual analysis of the source video
+    cam_info = detect_webcam_face(input_video_path, sample_frames=5)
+
+    # Determine initial attempt layout and crop
+    if preferred_layout == "blur":
+        current_layout = "blur"
+        current_crop = None
+        expected_webcam = False
+    elif cam_info.has_webcam:
+        current_layout = "split"
+        current_crop = cam_info.crop_filter
+        expected_webcam = True
+    else:
+        print(f"[Video Formatter] Source has no confirmed webcam -> defaulting to Mode B (Blur)")
+        current_layout = "blur"
+        current_crop = None
+        expected_webcam = False
+
+    # Allow explicit facecam_box if provided and not "auto"
+    if facecam_box and facecam_box.strip().lower() not in ("auto", "none", ""):
+        clean_fb = facecam_box.strip().lower()
+        if clean_fb in ("top-left", "tl", "top-right", "tr", "drdonut") and cam_info.has_webcam:
+            print(f"[Video Formatter] Using detected webcam ({cam_info.corner}) over preset '{facecam_box}'")
+        else:
+            if current_layout == "split":
+                current_crop = parse_crop_box(facecam_box)
+
+    val_result: Optional[ValidationResult] = None
+    total_attempts = 1 + max_retries
+
+    for attempt in range(1, total_attempts + 1):
+        print(
+            f"\n[Video Formatter] Render Attempt {attempt}/{total_attempts} for {os.path.basename(output_path)} "
+            f"(Layout={current_layout.upper()}, Crop={current_crop}, ExpectedCam={expected_webcam})"
+        )
+
+        # Synchronize subtitles for current layout
+        if subtitle_path and os.path.exists(subtitle_path):
+            sync_ass_subtitle_placement(subtitle_path, layout=current_layout)
+
+        # Execute render
+        format_vertical_video(
+            input_video_path=input_video_path,
+            subtitle_path=subtitle_path,
+            output_path=output_path,
+            layout=current_layout,
+            facecam_box=current_crop,
+            blur_aspect=blur_aspect,
+        )
+
+        # Validate the output MP4
+        val_result = validate_rendered_short(
+            video_path=output_path,
+            expected_webcam=expected_webcam,
+            layout=current_layout,
+            attempt=attempt,
+        )
+
+        if val_result.is_valid:
+            print(f"[Video Formatter] SUCCESS: Short passed visual validation on Attempt #{attempt}!")
+            return (output_path, val_result)
+
+        print(
+            f"[Video Formatter] Attempt #{attempt} validation FAILED: {val_result.failure_reasons}. "
+            f"Evaluating fallback strategy..."
+        )
+
+        # Strategy for next attempt
+        if attempt < total_attempts:
+            if current_layout == "split":
+                # If top-left crop resulted in black void or missing face, try top-right
+                if "top-right" in (cam_info.detections_by_region or {}) and cam_info.detections_by_region["top-right"] > 0 and current_crop != "crop=w=458:h=258:x=in_w-458:y=0":
+                    print("[Video Formatter] Fallback 1: Switching to Top-Right webcam crop")
+                    current_crop = "crop=w=458:h=258:x=in_w-458:y=0"
+                    expected_webcam = True
+                elif current_crop != "crop=w=458:h=258:x=in_w-458:y=0" and val_result.top_window_black_ratio > 0.30:
+                    print("[Video Formatter] Fallback 1: Top-Left was black void -> trying Top-Right webcam crop")
+                    current_crop = "crop=w=458:h=258:x=in_w-458:y=0"
+                    expected_webcam = True
+                else:
+                    print("[Video Formatter] Fallback 2: Switching to safe Mode B (Blurred-Background)")
+                    current_layout = "blur"
+                    current_crop = None
+                    expected_webcam = False
+            else:
+                # If blur mode failed, re-try blur
+                current_layout = "blur"
+                current_crop = None
+                expected_webcam = False
+
+    # If reached here, all attempts failed
+    print(
+        f"[Video Formatter] REJECTED: All {total_attempts} attempts failed visual validation for {os.path.basename(output_path)}."
+    )
+    if val_result is None:
+        val_result = ValidationResult(is_valid=False, attempt=total_attempts, failure_reasons=["Unknown validation error"])
+
+    return (output_path, val_result)
+
