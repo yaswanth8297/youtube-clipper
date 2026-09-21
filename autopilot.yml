@@ -6,6 +6,13 @@ on:
     - cron: '30 13 * * *'
   workflow_dispatch: # Allows manual trigger button
 
+concurrency:
+  group: production-autopilot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
@@ -14,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -47,12 +57,41 @@ jobs:
         run: |
           python daily_autopilot.py --check-now
 
-      - name: Commit Processed Stream Logs
-        if: always()
+      - name: Commit Processed Stream State
+        if: success()
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          touch processed_videos.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          echo "=== Git branch ==="
+          git branch --show-current
+          git rev-parse --abbrev-ref HEAD
+
+          echo "=== Processed state ==="
+          if [ -f processed_videos.txt ]; then
+            cat processed_videos.txt
+          else
+            echo "processed_videos.txt not found!"
+          fi
+
+          echo "=== Git status ==="
+          git status --short
+
           git add processed_videos.txt
-          git commit -m "chore: update processed stream log [skip ci]" || true
-          git push origin main || true
+
+          if git diff --cached --quiet; then
+            echo "No processed state changes to commit."
+          else
+            echo "Processed state changed. Committing..."
+            echo "=== Staged diff ==="
+            git diff --cached -- processed_videos.txt
+            git commit -m "chore: update processed stream state [skip ci]"
+
+            echo "=== Fetching and rebasing with origin/main ==="
+            git fetch origin main
+            git rebase origin/main
+
+            echo "=== Pushing to origin main ==="
+            git push origin HEAD:main
+            echo "Processed stream state successfully pushed to main."
+          fi

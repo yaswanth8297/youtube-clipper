@@ -59,6 +59,7 @@ def generate_ass_subtitles(
     max_pause_gap: float = 1.2,
     margin_v: int = 630,
     alignment: Optional[int] = None,
+    font_size: int = 72,
 ) -> str:
     """Transcribes audio from video and creates dynamic karaoke-style ASS subtitles.
 
@@ -149,7 +150,7 @@ def generate_ass_subtitles(
                 f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{line_text}"
             )
 
-    ass_content = create_ass_header(margin_v=margin_v, alignment=alignment) + "\n".join(dialogue_lines) + "\n"
+    ass_content = create_ass_header(font_size=font_size, margin_v=margin_v, alignment=alignment) + "\n".join(dialogue_lines) + "\n"
 
     with open(output_ass_path, "w", encoding="utf-8") as f:
         f.write(ass_content)

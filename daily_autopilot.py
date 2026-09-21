@@ -13,6 +13,7 @@ Automated hands-free production scheduler that:
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import time
@@ -78,14 +79,32 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 # 1. State Management & Video Tracking (processed_videos.txt)
 # ==============================================================================
 
+def extract_video_id(url_or_id: str) -> Optional[str]:
+    """Extracts YouTube 11-character video ID from URL or raw ID string."""
+    if not url_or_id:
+        return None
+    clean = str(url_or_id).strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", clean):
+        return clean
+    patterns = [
+        r"(?:v=|\/v\/|youtu\.be\/|\/embed\/|\/shorts\/|\/live\/)([A-Za-z0-9_-]{11})",
+        r"[?&]v=([A-Za-z0-9_-]{11})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, clean)
+        if m:
+            return m.group(1)
+    return None
+
+
 def load_processed_ids(
     txt_file: str = PROCESSED_FILE,
-    json_file: str = LEGACY_JSON_FILE,
+    json_file: Optional[str] = LEGACY_JSON_FILE,
 ) -> Set[str]:
     """Loads recorded processed video IDs from local text log and legacy JSON."""
     processed = set()
 
-    if os.path.exists(txt_file):
+    if txt_file and os.path.exists(txt_file):
         try:
             with open(txt_file, "r", encoding="utf-8") as f:
                 for line in f:
@@ -98,13 +117,14 @@ def load_processed_ids(
         except Exception as e:
             print(f"[Autopilot] Warning: Error reading {txt_file}: {e}")
 
-    if os.path.exists(json_file):
+    if json_file and os.path.exists(json_file):
         try:
             import json
             with open(json_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 for vid in data.get("processed_video_ids", []):
-                    processed.add(vid)
+                    if vid and isinstance(vid, str):
+                        processed.add(vid.strip())
         except Exception:
             pass
 
@@ -115,9 +135,25 @@ def record_processed_id(
     video_id: str,
     title: str = "",
     txt_file: str = PROCESSED_FILE,
-    json_file: str = LEGACY_JSON_FILE,
-) -> None:
-    """Appends newly processed video ID to processed_videos.txt and syncs JSON."""
+    json_file: Optional[str] = LEGACY_JSON_FILE,
+) -> bool:
+    """Appends newly processed video ID to processed_videos.txt and syncs JSON.
+
+    Guarantees:
+    - Never inserts duplicate video IDs into the state file.
+    - Preserves all existing historical entries intact.
+    - Uses exact 'VIDEO_ID  # timestamp - title' human-readable format.
+    - Returns True if newly recorded, False if already present or failed.
+    """
+    if not video_id:
+        return False
+
+    video_id = video_id.strip()
+    existing_ids = load_processed_ids(txt_file=txt_file, json_file=json_file)
+    if video_id in existing_ids:
+        print(f"[Autopilot] Video ID '{video_id}' is already recorded in {txt_file}. Skipping duplicate insertion.")
+        return False
+
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     clean_title = "".join(c for c in title if c.isprintable()).strip()
 
@@ -130,18 +166,22 @@ def record_processed_id(
         print(f"[Autopilot] Recorded video ID '{video_id}' in {txt_file}")
     except Exception as e:
         print(f"[Autopilot] Error writing to {txt_file}: {e}")
+        return False
 
-    try:
-        import json
-        state = {
-            "channel_id": DEFAULT_CHANNEL_ID,
-            "processed_video_ids": list(load_processed_ids(txt_file, json_file)),
-            "last_checked": datetime.now(timezone.utc).isoformat(),
-        }
-        with open(json_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+    if json_file:
+        try:
+            import json
+            state = {
+                "channel_id": DEFAULT_CHANNEL_ID,
+                "processed_video_ids": list(load_processed_ids(txt_file, json_file)),
+                "last_checked": datetime.now(timezone.utc).isoformat(),
+            }
+            with open(json_file, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    return True
 
 
 # ==============================================================================
@@ -444,10 +484,18 @@ def run_daily_autopilot(
     processed_ids = load_processed_ids(txt_file=state_file)
 
     target_url = youtube_url
-    target_vid_id = None
+    target_vid_id = extract_video_id(target_url) if target_url else None
     target_title = None
 
     if target_url:
+        if target_vid_id and target_vid_id in processed_ids:
+            print(f"[Autopilot] Skipping already-processed item: {target_vid_id}")
+            return {
+                "status": "already_processed",
+                "reason": f"Video {target_vid_id} already recorded in {state_file}",
+                "published_shorts": [],
+            }
+
         ready, reason = is_video_ready_for_clipping(target_url, min_duration=min_duration, max_age_days=0)
         if not ready:
             print(f"[Autopilot] Target video {target_url} not eligible: {reason}")
@@ -478,9 +526,12 @@ def run_daily_autopilot(
             return {"status": "no_entries", "published_shorts": []}
 
         for entry in feed_entries:
-            vid_id = entry["video_id"]
+            vid_id = entry.get("video_id")
+            if not vid_id:
+                continue
+
             if vid_id in processed_ids:
-                print(f"[Autopilot] Skipping already-processed item: {vid_id} ('{entry['title']}')")
+                print(f"[Autopilot] Skipping already-processed item: {vid_id}")
                 continue
 
             ready, reason = is_video_ready_for_clipping(
@@ -555,6 +606,7 @@ def run_daily_autopilot(
     print(f"\n[Autopilot] {len(rendered_items)} Short(s) verified and approved for publishing. Beginning publishing sequence...")
 
     published_shorts = []
+    publish_error = None
     if publish:
         try:
             from publisher import YouTubePublisher
@@ -590,10 +642,32 @@ def run_daily_autopilot(
                 published_shorts.append(pub_result)
 
         except Exception as e:
+            publish_error = e
             print(f"[Autopilot] Error during publishing sequence: {e}")
 
-    if target_vid_id:
+    # Resolve target video ID if still missing
+    if not target_vid_id and target_url:
+        target_vid_id = extract_video_id(target_url)
+
+    # Success gate: verify production run succeeded before recording as processed
+    is_successful_run = False
+    if publish:
+        if len(published_shorts) > 0:
+            is_successful_run = True
+        else:
+            print(
+                f"[Autopilot] Quality Gate Warning: Publishing was enabled, but 0 Shorts were published "
+                f"(Error: {publish_error}). Source stream '{target_vid_id}' WILL NOT be marked as processed."
+            )
+    else:
+        # If publish=False (local/render-only mode), success means verified shorts were rendered
+        if len(rendered_items) > 0:
+            is_successful_run = True
+
+    if is_successful_run and target_vid_id:
         record_processed_id(target_vid_id, target_title or "", txt_file=state_file)
+    elif not is_successful_run:
+        print(f"[Autopilot] Source stream '{target_vid_id}' was NOT marked as processed due to run failure.")
 
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
 
@@ -604,8 +678,9 @@ def run_daily_autopilot(
         print(f"  * {p.get('title')} -> {p.get('shorts_url')}")
     print("=" * 80 + "\n")
 
+    status = "success" if is_successful_run else "publish_failed"
     return {
-        "status": "success",
+        "status": status,
         "video_url": target_url,
         "rendered_count": len(rendered_items),
         "published_shorts": published_shorts,
@@ -720,7 +795,7 @@ def main():
 
     if args.check_now or args.url:
         print("[Autopilot] Executing one-off check now...")
-        run_daily_autopilot(
+        res = run_daily_autopilot(
             youtube_url=args.url,
             channel_id=args.channel_id,
             handle=args.handle,
@@ -736,6 +811,9 @@ def main():
             keep_output=args.keep_output,
             gemini_api_key=args.gemini_key,
         )
+        if res.get("status") in ("publish_failed", "error"):
+            print(f"[Autopilot] Run finished with failure status: {res.get('status')}")
+            sys.exit(1)
         return
 
     try:

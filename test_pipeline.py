@@ -290,6 +290,7 @@ def render_short(
     blur_aspect: str = "16:9",
     keep_temp: bool = False,
     ingestion: Optional[YouTubeIngestion] = None,
+    font_size: int = 72,
 ) -> str:
     """Renders a single LLM-approved Short (targeted section download + subtitle burn-in + vertical framing)."""
     os.makedirs(output_dir, exist_ok=True)
@@ -340,6 +341,7 @@ def render_short(
         model_size="base",
         margin_v=initial_sub_margin,
         alignment=2,
+        font_size=font_size,
     )
 
     final_short_path, val_result = render_and_validate_short_with_retry(
@@ -349,6 +351,7 @@ def render_short(
         preferred_layout=layout,
         facecam_box=facecam_box,
         blur_aspect=blur_aspect,
+        font_size=font_size,
     )
     curated_clip["validation_result"] = val_result
 
@@ -392,6 +395,7 @@ def run_pipeline(
     publish: bool = False,
     privacy_status: str = "private",
     keep_temp: bool = False,
+    font_size: int = 72,
 ):
     """Executes the complete YouTube highlight clipper pipeline with Gemini curation."""
     print("=" * 80)
@@ -558,6 +562,7 @@ def run_pipeline(
                 blur_aspect=blur_aspect,
                 keep_temp=keep_temp,
                 ingestion=ingestion,
+                font_size=font_size,
             )
             val_result = clip.get("validation_result")
             val_dict = val_result.to_dict() if val_result else {}
@@ -601,6 +606,7 @@ def run_pipeline(
                 blur_aspect=blur_aspect,
                 keep_temp=keep_temp,
                 ingestion=ingestion,
+                font_size=font_size,
             )
             val_result = fallback_clip.get("validation_result")
             val_dict = val_result.to_dict() if val_result else {}
@@ -728,6 +734,7 @@ def main():
     parser.add_argument("--privacy", type=str, choices=["private", "unlisted", "public"], default="private", help="Privacy status (default: private)")
     parser.add_argument("--keep-temp", action="store_true", help="Preserve intermediate sliced video and .ass files")
     parser.add_argument("--no-render", action="store_true", help="Skip video slicing and rendering")
+    parser.add_argument("--font-size", type=int, default=72, help="Subtitle font size for vertical Shorts (default: 72)")
     args = parser.parse_args()
 
     url = args.url
@@ -759,6 +766,7 @@ def main():
         publish=args.publish,
         privacy_status=args.privacy,
         keep_temp=args.keep_temp,
+        font_size=args.font_size,
     )
 
 

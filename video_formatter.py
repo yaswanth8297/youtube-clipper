@@ -420,6 +420,7 @@ def sync_ass_subtitle_placement(
     subtitle_path: str,
     layout: str = "split",
     margin_v: Optional[int] = None,
+    font_size: int = 72,
 ) -> str:
     """Ensures ASS subtitle file has proper alignment and vertical margin for layout.
 
@@ -460,6 +461,7 @@ def sync_ass_subtitle_placement(
             if line.startswith("Style:"):
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 23:
+                    parts[2] = str(font_size)
                     parts[18] = str(target_align)
                     parts[21] = str(target_margin)
                     line = ",".join(parts) + "\n"
@@ -732,6 +734,7 @@ def format_vertical_video(
     layout: str = "split",
     facecam_box: Optional[str] = None,
     blur_aspect: str = "16:9",
+    font_size: int = 72,
     **kwargs,
 ) -> str:
     """Renders a 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom).
@@ -791,9 +794,9 @@ def format_vertical_video(
     if subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0:
         sub_arg = subtitle_path.replace("\\", "/").replace(":", "\\:")
         if active_layout == "blur":
-            sub_style = "Alignment=2,MarginV=280,FontSize=18"
+            sub_style = f"Alignment=2,MarginV=280,FontSize={font_size},Bold=1,Outline=5,Shadow=2"
         else:
-            sub_style = "Alignment=2,MarginV=1000,FontSize=18"
+            sub_style = f"Alignment=2,MarginV=1000,FontSize={font_size},Bold=1,Outline=5,Shadow=2"
         filter_complex = (
             f"{base_filter};"
             f"[v_stacked]subtitles='{sub_arg}':force_style='{sub_style}'[v_out]"
@@ -829,6 +832,7 @@ def render_and_validate_short_with_retry(
     blur_aspect: str = "16:9",
     max_retries: int = 2,
     diagnostic_dir: str = "output/diagnostics",
+    font_size: int = 72,
     **kwargs,
 ) -> Tuple[str, ValidationResult]:
     """Renders a candidate Short and validates output with automatic retries and safe fallbacks.
@@ -908,7 +912,7 @@ def render_and_validate_short_with_retry(
 
         # Synchronize subtitles for current layout
         if subtitle_path and os.path.exists(subtitle_path):
-            sync_ass_subtitle_placement(subtitle_path, layout=current_layout)
+            sync_ass_subtitle_placement(subtitle_path, layout=current_layout, font_size=font_size)
 
         # Execute render
         format_vertical_video(
@@ -918,6 +922,7 @@ def render_and_validate_short_with_retry(
             layout=current_layout,
             facecam_box=current_crop,
             blur_aspect=blur_aspect,
+            font_size=font_size,
         )
 
         # Validate the output MP4
