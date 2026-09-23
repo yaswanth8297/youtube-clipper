@@ -42,6 +42,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
 
 # IDE & OS Configuration
 .vscode/
