@@ -22,17 +22,17 @@ class TestLLMCurator(unittest.TestCase):
             {
                 "start": 15.0,
                 "end": 22.0,
-                "text": "Wait what is that creature right behind you?!",
+                "text": "Wait what happened to the farlands and world border?!",
                 "words": [
                     {"word": "Wait", "start": 15.0, "end": 15.5},
                     {"word": "what", "start": 15.5, "end": 16.0},
-                    {"word": "is", "start": 16.0, "end": 16.3},
+                    {"word": "happened", "start": 16.0, "end": 16.5},
                 ],
             },
             {
                 "start": 23.0,
                 "end": 35.0,
-                "text": "Oh my god it just jumped onto the table no way!",
+                "text": "It is literally 12 million blocks away who agrees with this!",
                 "words": [],
             },
         ]
@@ -49,8 +49,8 @@ class TestLLMCurator(unittest.TestCase):
     def test_extract_transcript_in_window(self):
         data = extract_transcript_in_window(self.sample_transcript, 12.0, 25.0)
         self.assertIn("welcome back", data["text"])
-        self.assertIn("creature", data["text"])
-        self.assertIn("jumped onto the table", data["text"])
+        self.assertIn("farlands", data["text"])
+        self.assertIn("12 million", data["text"])
         self.assertEqual(len(data["segments"]), 3)
 
     def test_curator_without_api_key(self):
@@ -59,6 +59,7 @@ class TestLLMCurator(unittest.TestCase):
             self.sample_transcript,
             self.sample_candidates,
             api_key=None,
+            min_score=60.0,
         )
         self.assertEqual(len(results), 1)
         # Should skip leading filler word "Wait" at 15.0s and snap to "what" at 15.5s
@@ -78,6 +79,7 @@ class TestLLMCurator(unittest.TestCase):
             self.sample_transcript,
             self.sample_candidates,
             api_key=None,
+            min_score=60.0,
         )
         res = results[0]
         self.assertIn("metadata", res)
@@ -107,16 +109,16 @@ class TestLLMCurator(unittest.TestCase):
     def test_refine_clip_boundaries(self):
         from llm_curator import refine_clip_boundaries
 
-        # Short clip (15s to 25s = 10s) -> should skip filler "Wait", add cooldown and enforce minimum 25s
+        # Short clip (15s to 25s = 10s) -> should skip filler "Wait", add cooldown and enforce minimum 25s when requested
         start, end = refine_clip_boundaries(
-            15.0, 25.0, self.sample_transcript, cooldown_buffer=1.8
+            15.0, 25.0, self.sample_transcript, cooldown_buffer=1.8, min_duration=25.0
         )
         self.assertEqual(start, 15.5)
         self.assertAlmostEqual(end - start, 25.0, places=1)
 
-        # Long clip (15s to 70s = 55s) -> should clamp to maximum 45s
+        # Long clip (15s to 70s = 55s) -> should clamp to maximum 45s when requested
         start_long, end_long = refine_clip_boundaries(
-            15.0, 70.0, self.sample_transcript
+            15.0, 70.0, self.sample_transcript, max_duration=45.0
         )
         self.assertEqual(start_long, 15.5)
         self.assertAlmostEqual(end_long - start_long, 45.0, places=1)

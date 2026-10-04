@@ -422,6 +422,7 @@ def run_pipeline(
     print(f"  * ID      : {video_id}")
     print(f"  * Channel : {metadata.get('uploader')}")
     duration = metadata.get("duration") or 0
+    total_duration = float(duration)
     print(f"  * Duration: {format_timestamp(duration)} ({duration}s)")
     print(f"  * Webpage : {metadata.get('webpage_url')}")
 
@@ -608,6 +609,12 @@ def run_pipeline(
         model_name=gemini_model,
         top_k=max_shorts,
     )
+
+    for c in curated_candidates:
+        c["video_id"] = video_id
+        c["source_url"] = youtube_url
+        c["source_title"] = metadata.get("title", "")
+        c["uploader"] = metadata.get("uploader", "DrDonut")
 
     effective_facecam = facecam_box if facecam_box else facecam_pos
     rendered_shorts = []
