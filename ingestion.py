@@ -173,15 +173,17 @@ class YouTubeIngestion:
             ydl_opts["force_keyframes_at_cuts"] = True
 
         if audio_only:
-            # Download audio stream natively in m4a/aac to avoid Windows FFmpeg remux crashes
+            # For audio extraction, avoid client-specific extractor overrides
+            # so yt-dlp can locate full pure-audio streams (e.g. format 140 M4A / 251 WebM)
+            ydl_opts.pop("extractor_args", None)
             ydl_opts.update({
-                "format": "ba[abr<=64]/ba/bestaudio",
+                "format": "bestaudio[ext=m4a]/bestaudio/ba/b/best",
                 "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
                 "fixup": "never",
             })
         else:
             ydl_opts.update({
-                "format": "bv*[height<=1080]+ba/b",
+                "format": "bv*[height<=1080]+ba/b/best",
                 "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
                 "merge_output_format": "mp4",
             })
@@ -260,8 +262,62 @@ class YouTubeIngestion:
 
         return peaks
 
+    def _get_ffmpeg_bin(self) -> str:
+        """Resolves the active FFmpeg binary path."""
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            if self.ffmpeg_dir:
+                ffmpeg_bin = os.path.join(
+                    self.ffmpeg_dir, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+                )
+            else:
+                ffmpeg_bin = "ffmpeg"
+        return ffmpeg_bin
+
+    def _extract_audio_from_media(self, media_path: str, video_id: str) -> str:
+        """Normalizes audio track to an M4A container if the downloaded file is a video container."""
+        _, ext = os.path.splitext(media_path)
+        ext_lower = ext.lower()
+        if ext_lower in [".m4a", ".mp3", ".opus", ".wav", ".aac", ".webm"]:
+            return media_path
+
+        target_m4a = os.path.join(self.download_dir, f"{video_id}.m4a")
+        if os.path.abspath(media_path) == os.path.abspath(target_m4a):
+            return target_m4a
+
+        ffmpeg_bin = self._get_ffmpeg_bin()
+        print(f"[ingestion] Normalizing audio track from {os.path.basename(media_path)} to {os.path.basename(target_m4a)} via FFmpeg...")
+
+        # Fast lossless stream copy if audio stream is AAC
+        cmd_copy = [
+            ffmpeg_bin, "-y", "-i", media_path,
+            "-vn", "-c:a", "copy", target_m4a
+        ]
+        res = subprocess.run(cmd_copy, capture_output=True, text=True)
+        if res.returncode == 0 and os.path.exists(target_m4a) and os.path.getsize(target_m4a) > 1024:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
+            return target_m4a
+
+        # Re-encode to AAC if stream copy is not supported
+        cmd_encode = [
+            ffmpeg_bin, "-y", "-i", media_path,
+            "-vn", "-c:a", "aac", "-b:a", "128k", target_m4a
+        ]
+        res2 = subprocess.run(cmd_encode, capture_output=True, text=True)
+        if res2.returncode == 0 and os.path.exists(target_m4a) and os.path.getsize(target_m4a) > 1024:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
+            return target_m4a
+
+        return media_path
+
     def download_audio(self) -> str:
-        """Downloads the audio track directly without crashing FFmpeg.
+        """Downloads the audio track directly with resilient format fallbacks.
 
         Returns:
             str: The local file path of the downloaded audio file.
@@ -273,12 +329,18 @@ class YouTubeIngestion:
         for ext in [".m4a", ".mp4", ".mp3", ".webm", ".opus", ".wav"]:
             candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
             if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                if ext.lower() == ".mp4":
+                    return self._extract_audio_from_media(candidate, video_id)
                 return candidate
 
         ydl_opts = self._get_ydl_options(audio_only=True)
+        download_success = False
+
+        # Attempt 1: Configured primary audio selector
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
                 ydl.download([self.url])
+            download_success = True
         except Exception as e:
             err_msg = str(e).lower()
             if "sign in to confirm" in err_msg or "bot" in err_msg:
@@ -287,11 +349,43 @@ class YouTubeIngestion:
                 print("To bypass this, please export cookies from your browser into 'cookies.txt'")
                 print(f"in the project root directory:\n  {os.path.abspath('cookies.txt')}")
                 print("=" * 78 + "\n")
-            raise
+                raise
+
+            is_format_error = (
+                "requested format is not available" in err_msg
+                or "format is not available" in err_msg
+            )
+            if not is_format_error:
+                # Do NOT hide unrelated errors (e.g. network failure, permission denied)
+                raise
+
+            print(f"[ingestion] Primary audio format selector failed ({e}).")
+            print("[ingestion] Retrying with broad fallback selector 'bestaudio/best'...")
+
+        # Attempt 2: Fallback selector if Attempt 1 had format unavailability
+        if not download_success:
+            fallback_opts = dict(ydl_opts)
+            fallback_opts["format"] = "bestaudio/best"
+            if "extractor_args" in fallback_opts:
+                fallback_opts.pop("extractor_args", None)
+            fallback_opts.pop("fixup", None)
+            try:
+                with self._safe_youtube_dl(fallback_opts) as ydl:
+                    ydl.download([self.url])
+                download_success = True
+            except Exception as e:
+                err_msg = str(e).lower()
+                if "sign in to confirm" in err_msg or "bot" in err_msg:
+                    print("\n" + "=" * 78)
+                    print("[BOT VERIFICATION ERROR] YouTube requires authentication to download audio.")
+                    print("=" * 78 + "\n")
+                raise
 
         for ext in [".m4a", ".mp4", ".mp3", ".webm", ".opus", ".wav"]:
             candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
             if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                if ext.lower() == ".mp4":
+                    return self._extract_audio_from_media(candidate, video_id)
                 return candidate
 
         raise FileNotFoundError(
@@ -333,7 +427,7 @@ class YouTubeIngestion:
         format_selector = (
             "bestvideo[protocol*=m3u8][height<=1080]+bestaudio[protocol*=m3u8]/"
             "bestvideo[height<=1080]+bestaudio/"
-            "bv*[height<=1080]+ba/b"
+            "bv*[height<=1080]+ba/b/best"
         )
 
         ydl_opts: Dict[str, Any] = {
@@ -356,9 +450,11 @@ class YouTubeIngestion:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
 
+        download_success = False
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
                 ydl.download([self.url])
+            download_success = True
         except Exception as e:
             err_msg = str(e).lower()
             if "sign in to confirm" in err_msg or "bot" in err_msg:
@@ -367,7 +463,27 @@ class YouTubeIngestion:
                 print("YouTube requires authentication for this video.")
                 print("Please provide a fresh cookies.txt file.")
                 print("=" * 78 + "\n")
-            raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
+                raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
+
+            is_format_error = (
+                "requested format is not available" in err_msg
+                or "format is not available" in err_msg
+            )
+            if not is_format_error:
+                raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
+
+            print(f"[ingestion] Primary video format selector failed ({e}). Retrying with broad fallback...")
+
+        if not download_success:
+            fallback_opts = dict(ydl_opts)
+            fallback_opts["format"] = "bv*[height<=1080]+ba/b/best"
+            if "extractor_args" in fallback_opts:
+                fallback_opts.pop("extractor_args", None)
+            try:
+                with self._safe_youtube_dl(fallback_opts) as ydl:
+                    ydl.download([self.url])
+            except Exception as e:
+                raise RuntimeError(f"yt-dlp failed to download the video section after fallback:\n{e}") from e
 
         candidates = [
             os.path.join(self.download_dir, f)
@@ -380,15 +496,7 @@ class YouTubeIngestion:
             )
         source_path = max(candidates, key=os.path.getsize)
 
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin:
-            if self.ffmpeg_dir:
-                ffmpeg_bin = os.path.join(
-                    self.ffmpeg_dir, "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-                )
-            else:
-                ffmpeg_bin = "ffmpeg"
-
+        ffmpeg_bin = self._get_ffmpeg_bin()
         cmd = [
             ffmpeg_bin, "-y", "-i", source_path,
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",

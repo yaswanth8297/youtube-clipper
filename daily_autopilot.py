@@ -661,22 +661,24 @@ def run_daily_autopilot(
                 f"(Error: {publish_error}). Source stream '{target_vid_id}' WILL NOT be marked as processed."
             )
     else:
-        # If publish=False (local/render-only mode), success means verified shorts were rendered
-        if len(rendered_items) > 0:
-            is_successful_run = True
+        # If publish=False (dry-run/test mode), do not mutate persistent processed video state
+        print(f"[Autopilot] Notice: Running in --no-publish mode. Source stream '{target_vid_id}' will NOT be recorded as processed.")
 
-    if is_successful_run and target_vid_id:
+    if publish and is_successful_run and target_vid_id:
         record_processed_id(target_vid_id, target_title or "", txt_file=state_file)
-    elif not is_successful_run:
+    elif publish and not is_successful_run:
         print(f"[Autopilot] Source stream '{target_vid_id}' was NOT marked as processed due to run failure.")
 
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
 
-    # Automatically trigger channel learning loop & velocity tracking
-    try:
-        sync_channel_learning_loop()
-    except Exception as e:
-        print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
+    # Automatically trigger channel learning loop & velocity tracking on published runs
+    if publish:
+        try:
+            sync_channel_learning_loop()
+        except Exception as e:
+            print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
+    else:
+        print("[Autopilot] Notice: Learning database sync skipped in --no-publish mode.")
 
     print("\n" + "=" * 80)
     print(f"  AUTOPILOT COMPLETE: {len(published_shorts)} SHORT(S) PUBLISHED")

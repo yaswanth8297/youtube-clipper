@@ -212,5 +212,99 @@ class TestViralPipelineSuite(unittest.TestCase):
         self.assertLess(res_low["viral_score"], 80.0)
 
 
+class TestIngestionFormatRobustness(unittest.TestCase):
+    """Regression test verifying yt-dlp format selection robustness & graceful fallback."""
+
+    def test_audio_format_selector_has_broad_fallback(self):
+        """The audio format selector must not require a single unavailable format."""
+        from ingestion import YouTubeIngestion
+        ingestion = YouTubeIngestion(url="https://www.youtube.com/watch?v=mock_video")
+        opts = ingestion._get_ydl_options(audio_only=True)
+        fmt = opts.get("format", "")
+
+        # Must not be hardcoded to a single format ID
+        self.assertNotIn("140/bestaudio", fmt)
+        self.assertNotIn("ba[abr<=64]/ba/bestaudio", fmt)
+
+        # Must have fallback to generic streams (/b or /best)
+        self.assertTrue(
+            "/b" in fmt or "/best" in fmt,
+            f"Audio format selector '{fmt}' lacks generic stream fallback (/b or /best)"
+        )
+
+    def test_download_audio_fallback_on_format_unavailable(self):
+        """If primary download raises 'Requested format is not available', fallback engages and succeeds."""
+        import tempfile
+        import os
+        from unittest.mock import patch, MagicMock
+        from ingestion import YouTubeIngestion
+        import yt_dlp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ingestion = YouTubeIngestion(
+                url="https://www.youtube.com/watch?v=mock_video",
+                download_dir=tmpdir,
+            )
+
+            # Mock metadata extraction so we don't hit YouTube
+            ingestion.extract_metadata = MagicMock(return_value={"id": "mock_video", "title": "Mock Video"})
+
+            call_count = 0
+            mock_file_path = os.path.join(tmpdir, "mock_video.m4a")
+
+            class MockYDLContext:
+                def __init__(self, opts):
+                    self.opts = opts
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+                def download(self, urls):
+                    nonlocal call_count
+                    call_count += 1
+                    if call_count == 1:
+                        # Primary attempt fails with the exact YouTube format error
+                        raise yt_dlp.utils.DownloadError(
+                            "ERROR: [youtube] mock_video: Requested format is not available. "
+                            "Use --list-formats for a list of available formats"
+                        )
+                    # Second attempt (fallback) succeeds by creating dummy audio file
+                    with open(mock_file_path, "wb") as f:
+                        f.write(b"MOCK_AUDIO_DATA_VALID_HEADER" * 50)
+
+            with patch.object(ingestion, "_safe_youtube_dl", side_effect=MockYDLContext):
+                result_path = ingestion.download_audio()
+
+            # Verifications:
+            # 1. Exactly 2 attempts (primary + fallback)
+            self.assertEqual(call_count, 2, "Expected primary attempt followed by fallback attempt")
+            # 2. Returned path exists and is the expected file
+            self.assertTrue(os.path.exists(result_path))
+            self.assertEqual(os.path.abspath(result_path), os.path.abspath(mock_file_path))
+
+    def test_download_audio_does_not_mask_unrelated_errors(self):
+        """Unrelated exceptions (e.g. network timeout) must be raised immediately, not masked."""
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from ingestion import YouTubeIngestion
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ingestion = YouTubeIngestion(
+                url="https://www.youtube.com/watch?v=mock_video",
+                download_dir=tmpdir,
+            )
+            ingestion.extract_metadata = MagicMock(return_value={"id": "mock_video", "title": "Mock Video"})
+
+            class MockErrorYDL:
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+                def download(self, urls):
+                    raise ConnectionResetError("Remote server closed connection unexpectedly")
+
+            with patch.object(ingestion, "_safe_youtube_dl", return_value=MockErrorYDL()):
+                with self.assertRaises(ConnectionResetError):
+                    ingestion.download_audio()
+
+
 if __name__ == "__main__":
     unittest.main()
