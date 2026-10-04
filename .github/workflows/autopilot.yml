@@ -122,7 +122,7 @@ jobs:
           echo "=== Starting pipeline ==="
           python daily_autopilot.py --check-now
 
-      - name: Commit Processed Stream State
+      - name: Commit Processed Stream & Learning State
         if: success()
         run: |
           git config user.name "github-actions[bot]"
@@ -142,15 +142,22 @@ jobs:
           echo "=== Git status ==="
           git status --short
 
+          # Safely stage only intended state files
           git add processed_videos.txt
+          if [ -f channel_profile.json ]; then
+            git add channel_profile.json
+          fi
+          if [ -f learning_database.json ]; then
+            git add learning_database.json
+          fi
 
           if git diff --cached --quiet; then
-            echo "No processed state changes to commit."
+            echo "No processed stream or learning state changes to commit."
           else
-            echo "Processed state changed. Committing..."
+            echo "State changed. Committing..."
             echo "=== Staged diff ==="
-            git diff --cached -- processed_videos.txt
-            git commit -m "chore: update processed stream state [skip ci]"
+            git diff --cached --stat
+            git commit -m "chore: update processed stream state & learning database [skip ci]"
 
             echo "=== Fetching and rebasing with origin/main ==="
             git fetch origin main
@@ -158,5 +165,5 @@ jobs:
 
             echo "=== Pushing to origin main ==="
             git push origin HEAD:main
-            echo "Processed stream state successfully pushed to main."
+            echo "State successfully pushed to main."
           fi

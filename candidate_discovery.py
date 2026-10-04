@@ -1,0 +1,899 @@
+"""Multi-Signal Candidate Discovery Engine for DrDonut Viral Clipper.
+
+Implements full-source candidate coverage across multiple independent signals:
+1. Audience Engagement Heatmap (YouTube replay/retention peaks)
+2. Audio Volume & Energy Spikes (RMS energy peaks, sudden dynamic onset, crest factor)
+3. Transcript Hooks & Curiosity Triggers (questions, conflict, high-stakes phrases)
+4. Emotion & Speech Intensity (rapid speech rate, shouting, exclamations, all-caps)
+5. Laughter & Dramatic Reactions (laughter tokens, shock expressions)
+6. Narrative Climax & Payoffs (setup -> twist -> resolution arcs)
+7. Visual Activity & Scene Transitions (fast gameplay cuts, rapid motion)
+
+Produces a rich candidate pool (20-50 candidates), clusters overlapping windows,
+scores all candidates, and refines top-K candidates to reliably surface the strongest
+viral moments across any stream without missing known high-performing climaxes.
+"""
+
+import json
+import math
+import os
+import re
+import subprocess
+import urllib.request
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import numpy as np
+
+from audio_detector import _find_ffmpeg, _stream_rms, detect_audio_peaks
+from ingestion import YouTubeIngestion
+from title_generator import generate_event_aware_titles, score_title_detailed
+from viral_detector import (
+    HIGH_HOOK_TRIGGERS,
+    PAYOFF_TRIGGERS,
+    calculate_heuristic_viral_score,
+    evaluate_opening_candidates,
+    optimize_clip_duration,
+)
+
+
+# Signal Names
+SIGNAL_HEATMAP = "heatmap"
+SIGNAL_AUDIO_SPIKE = "audio_spike"
+SIGNAL_TRANSCRIPT_HOOK = "transcript_hook"
+SIGNAL_EMOTION_INTENSITY = "emotion_intensity"
+SIGNAL_LAUGHTER_EXCLAMATION = "laughter_exclamation"
+SIGNAL_NARRATIVE_CLIMAX = "narrative_climax"
+SIGNAL_VISUAL_ACTIVITY = "visual_activity"
+
+
+def fetch_source_captions(
+    ingestion: YouTubeIngestion,
+    video_url: str,
+) -> List[Dict[str, Any]]:
+    """Fetches full-source captions from YouTube (automatic or manual) via yt-dlp json3 format.
+
+    Returns standard segment list: [{'start': float, 'end': float, 'text': str, 'words': [...]}]
+    """
+    import yt_dlp
+
+    ydl_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+    }
+    if ingestion.cookies_file and os.path.exists(ingestion.cookies_file):
+        ydl_opts["cookiefile"] = ingestion.cookies_file
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(video_url, download=False)
+            if not info:
+                return []
+
+            # Check manual subtitles first, then automatic captions
+            captions_dict = info.get("subtitles", {})
+            if "en" not in captions_dict:
+                captions_dict = info.get("automatic_captions", {})
+
+            en_subs = captions_dict.get("en", [])
+            if not en_subs:
+                # Try any English variant (en-US, en-GB, etc.)
+                for k in captions_dict.keys():
+                    if k.startswith("en"):
+                        en_subs = captions_dict[k]
+                        break
+
+            if not en_subs:
+                return []
+
+            json3_url = None
+            for fmt in en_subs:
+                if fmt.get("ext") == "json3":
+                    json3_url = fmt.get("url")
+                    break
+
+            if not json3_url:
+                return []
+
+            req = urllib.request.Request(
+                json3_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            events = data.get("events", [])
+            segments: List[Dict[str, Any]] = []
+
+            for ev in events:
+                start_ms = ev.get("tStartMs", 0)
+                dur_ms = ev.get("dDurationMs", 0)
+                segs = ev.get("segs", [])
+                text = "".join(s.get("utf8", "") for s in segs).strip()
+                if not text or text == "\n":
+                    continue
+
+                words: List[Dict[str, Any]] = []
+                for s in segs:
+                    w_text = s.get("utf8", "").strip()
+                    if not w_text or w_text == "\n":
+                        continue
+                    w_offset = s.get("tOffsetMs", 0)
+                    w_start = (start_ms + w_offset) / 1000.0
+                    words.append({
+                        "word": w_text,
+                        "start": round(w_start, 2),
+                        "end": round(w_start + 0.35, 2),
+                    })
+
+                seg_start = start_ms / 1000.0
+                seg_end = (start_ms + dur_ms) / 1000.0
+                segments.append({
+                    "start": round(seg_start, 2),
+                    "end": round(seg_end, 2),
+                    "text": text,
+                    "words": words,
+                })
+
+            return segments
+    except Exception as e:
+        print(f"  [candidate_discovery] Note: could not fetch YouTube auto captions ({e})")
+        return []
+
+
+def detect_heatmap_signals(
+    ingestion: YouTubeIngestion,
+    min_start_time: float = 60.0,
+    top_n: int = 35,
+) -> List[Dict[str, Any]]:
+    """Signal 1: Extract candidate windows from YouTube audience retention/replay peaks."""
+    candidates = []
+    try:
+        raw_peaks = ingestion.get_heatmap_peaks(top_n=top_n)
+    except Exception as e:
+        print(f"  [candidate_discovery] Heatmap fetch failed: {e}")
+        return []
+
+    for p in raw_peaks:
+        s_time = float(p.get("start_time", 0.0))
+        e_time = float(p.get("end_time", s_time + 20.0))
+        val = float(p.get("value", 0.0))
+
+        if s_time < min_start_time:
+            continue
+
+        # Create candidate window centered on the retention peak
+        c_start = max(min_start_time, s_time - 3.0)
+        c_end = max(c_start + 22.0, e_time + 6.0)
+
+        candidates.append({
+            "signal": SIGNAL_HEATMAP,
+            "clip_start": round(c_start, 2),
+            "clip_end": round(c_end, 2),
+            "strength": round(val, 3),
+            "heatmap_value": round(val, 3),
+            "reason": f"Audience retention/replay peak (score {val:.2f})",
+        })
+
+    return candidates
+
+
+def detect_audio_spike_signals(
+    audio_path: str,
+    duration: float,
+    min_start_time: float = 60.0,
+) -> List[Dict[str, Any]]:
+    """Signal 2: Detect audio spikes using multi-threshold energy and crest-factor analysis."""
+    candidates = []
+    if not os.path.exists(audio_path):
+        return []
+
+    sample_rate = 11025
+    frame_length = 2048
+    hop_length = 512
+
+    try:
+        rms = _stream_rms(
+            audio_path,
+            sample_rate=sample_rate,
+            frame_length=frame_length,
+            hop_length=hop_length,
+        )
+    except Exception as e:
+        print(f"  [candidate_discovery] Audio RMS analysis error: {e}")
+        return []
+
+    if len(rms) == 0:
+        return []
+
+    avg_rms = float(np.mean(rms))
+    if avg_rms <= 1e-6:
+        return []
+
+    # 1. Multi-threshold peak search
+    for factor, gap in [(2.2, 20.0), (3.0, 15.0)]:
+        thresh = factor * avg_rms
+        # Find local maxima
+        local_max = np.zeros(len(rms), dtype=bool)
+        if len(rms) > 2:
+            local_max[1:-1] = (rms[1:-1] >= rms[:-2]) & (rms[1:-1] >= rms[2:])
+        indices = np.flatnonzero((rms >= thresh) & local_max)
+
+        for idx in indices:
+            t = float(idx * hop_length / sample_rate)
+            if t < min_start_time or t > duration - 10.0:
+                continue
+
+            c_start = max(min_start_time, t - 6.0)
+            c_end = min(duration, t + 22.0)
+            ratio = float(rms[idx] / avg_rms)
+
+            candidates.append({
+                "signal": SIGNAL_AUDIO_SPIKE,
+                "clip_start": round(c_start, 2),
+                "clip_end": round(c_end, 2),
+                "strength": round(ratio, 2),
+                "audio_peak_time": round(t, 2),
+                "reason": f"Audio volume spike ({ratio:.1f}x baseline at {t:.1f}s)",
+            })
+
+    return candidates
+
+
+def detect_transcript_signals(
+    segments: List[Dict[str, Any]],
+    duration: float,
+    min_start_time: float = 60.0,
+) -> List[Dict[str, Any]]:
+    """Signals 3, 4, 5, 6: Extract candidate windows from speech transcript.
+
+    Includes:
+    - Transcript Hooks (curiosity questions, dramatic setup, high stakes)
+    - Emotion & Speech Intensity (rapid speech rate, shouting, exclamations)
+    - Laughter & Dramatic Reactions
+    - Narrative Climax & Payoffs (setup -> twist -> resolution)
+    """
+    candidates = []
+    if not segments:
+        return []
+
+    # Pre-compile patterns
+    hook_patterns = [re.compile(p, re.IGNORECASE) for p in HIGH_HOOK_TRIGGERS]
+    payoff_patterns = [re.compile(p, re.IGNORECASE) for p in PAYOFF_TRIGGERS]
+
+    drama_terms = re.compile(
+        r"\b(bounty|pearl\s+stasis|stasis\s+chamber|pull\s+it|cheater|cheating|hacker|"
+        r"clutch|saved\s+you|200\s+mil|100\s+mil|unexpected\s+death|popped\s+to\s+my|"
+        r"one\s+shot|one\s+totem|drowning|oxygen|air|water|underwater|he\s+hit\s+me|"
+        r"punch\s+me|why\s+did\s+you|what\s+did\s+i\s+do|already\s+dying|trapped|run\s+run)\b",
+        re.IGNORECASE
+    )
+
+    for i, seg in enumerate(segments):
+        t_start = seg.get("start", 0.0)
+        t_end = seg.get("end", t_start + 3.0)
+        text = seg.get("text", "")
+
+        if t_start < min_start_time or t_end > duration:
+            continue
+
+        # Look ahead 25-35s to build a natural window
+        window_end = min(duration, t_start + 30.0)
+        window_segs = [s for s in segments if t_start <= s.get("start", 0.0) <= window_end]
+        window_text = " ".join(s.get("text", "") for s in window_segs)
+        total_words = sum(len(s.get("words", [])) or len(s.get("text", "").split()) for s in window_segs)
+        win_dur = max(window_end - t_start, 1.0)
+        wps = total_words / win_dur
+
+        # 1. Transcript Hook Detection
+        hook_match = any(p.search(text) for p in hook_patterns) or ("?" in text and len(text.split()) >= 3)
+        drama_match = drama_terms.search(window_text)
+
+        if hook_match or drama_match:
+            strength = 7.5
+            if hook_match and drama_match:
+                strength = 9.0
+            candidates.append({
+                "signal": SIGNAL_TRANSCRIPT_HOOK,
+                "clip_start": round(max(min_start_time, t_start - 2.0), 2),
+                "clip_end": round(window_end, 2),
+                "strength": strength,
+                "reason": f"High curiosity dialogue hook: '{text[:50]}...'",
+            })
+
+        # 2. Emotion & Speech Intensity Detection
+        # Rapid speech rate (> 3.5 words/sec) or multiple exclamation marks
+        exclamations = window_text.count("!")
+        shout_tokens = sum(1 for w in window_text.split() if w.isupper() and len(w) >= 3)
+        if wps >= 3.3 or exclamations >= 2 or shout_tokens >= 2:
+            candidates.append({
+                "signal": SIGNAL_EMOTION_INTENSITY,
+                "clip_start": round(max(min_start_time, t_start - 2.0), 2),
+                "clip_end": round(window_end, 2),
+                "strength": round(min(10.0, 6.0 + wps + (exclamations * 0.5)), 2),
+                "reason": f"High speech intensity ({wps:.1f} wps, {exclamations} exclamations)",
+            })
+
+        # 3. Laughter & Dramatic Reaction Detection
+        if any(tok in window_text.lower() for tok in ["haha", "lmao", "no way", "oh my god bro", "oh my gosh", "bro bro bro"]):
+            candidates.append({
+                "signal": SIGNAL_LAUGHTER_EXCLAMATION,
+                "clip_start": round(max(min_start_time, t_start - 2.0), 2),
+                "clip_end": round(window_end, 2),
+                "strength": 7.8,
+                "reason": "Audible laughter / dramatic verbal reaction",
+            })
+
+        # 4. Narrative Climax & Payoffs (Setup followed by twist/payoff)
+        payoff_match = any(p.search(window_text) for p in payoff_patterns)
+        if drama_match and payoff_match:
+            candidates.append({
+                "signal": SIGNAL_NARRATIVE_CLIMAX,
+                "clip_start": round(max(min_start_time, t_start - 2.0), 2),
+                "clip_end": round(window_end, 2),
+                "strength": 8.5,
+                "reason": f"Narrative setup and payoff resolved: '{drama_match.group(0)}'",
+            })
+
+    return candidates
+
+
+def detect_visual_activity_signals(
+    video_path: Optional[str],
+    duration: float,
+    min_start_time: float = 60.0,
+) -> List[Dict[str, Any]]:
+    """Signal 7: Fast scene/motion change detection using FFmpeg scene filter."""
+    candidates = []
+    if not video_path or not os.path.exists(video_path):
+        return []
+
+    ffmpeg_bin = _find_ffmpeg()
+    cmd = [
+        ffmpeg_bin,
+        "-v", "error",
+        "-ss", str(min_start_time),
+        "-i", video_path,
+        "-vf", "select='gt(scene,0.3)',metadata=print:file=-",
+        "-f", "null",
+        "-",
+    ]
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        lines = proc.stdout.splitlines() if proc.stdout else []
+        for line in lines:
+            if "pts_time:" in line:
+                try:
+                    t_val = float(line.split("pts_time:")[1].strip()) + min_start_time
+                    if min_start_time <= t_val <= duration - 10.0:
+                        candidates.append({
+                            "signal": SIGNAL_VISUAL_ACTIVITY,
+                            "clip_start": round(max(min_start_time, t_val - 4.0), 2),
+                            "clip_end": round(min(duration, t_val + 24.0), 2),
+                            "strength": 7.0,
+                            "reason": f"Sudden visual gameplay scene cut / motion burst at {t_val:.1f}s",
+                        })
+                except ValueError:
+                    pass
+    except Exception as e:
+        # Non-fatal if visual probe times out or is unsupported
+        pass
+
+    return candidates
+
+
+def cluster_and_deduplicate_candidates(
+    raw_candidates: List[Dict[str, Any]],
+    duration: float,
+    min_separation_seconds: float = 22.0,
+    target_max_pool: int = 50,
+) -> List[Dict[str, Any]]:
+    """Event-Anchored Non-Maximum Suppression (NMS) deduplication.
+
+    Prevents transitive chaining by greedily anchoring on the strongest moments
+    and merging any overlapping/proximate signals within min_separation_seconds
+    into the anchor's consensus cluster.
+    """
+    if not raw_candidates:
+        return []
+
+    # Sort all raw candidates by signal strength / importance descending
+    # Prioritize: Heatmap > Narrative Climax > Audio Spike > Transcript Hook > Visual
+    signal_priority = {
+        SIGNAL_HEATMAP: 5,
+        SIGNAL_NARRATIVE_CLIMAX: 4,
+        SIGNAL_AUDIO_SPIKE: 3,
+        SIGNAL_TRANSCRIPT_HOOK: 2,
+        SIGNAL_EMOTION_INTENSITY: 2,
+        SIGNAL_LAUGHTER_EXCLAMATION: 1,
+        SIGNAL_VISUAL_ACTIVITY: 1,
+    }
+
+    def cand_rank_key(c: Dict[str, Any]) -> Tuple[float, float]:
+        prio = signal_priority.get(c.get("signal", ""), 0)
+        strength = float(c.get("strength", 0.0))
+        return (prio, strength)
+
+    sorted_by_strength = sorted(raw_candidates, key=cand_rank_key, reverse=True)
+
+    event_clusters: List[Dict[str, Any]] = []
+
+    for cand in sorted_by_strength:
+        c_mid = (cand["clip_start"] + cand["clip_end"]) / 2.0
+
+        # Check if this candidate belongs to an existing event cluster
+        matched_cluster = None
+        for cluster in event_clusters:
+            cluster_mid = (cluster["clip_start"] + cluster["clip_end"]) / 2.0
+            if abs(c_mid - cluster_mid) <= min_separation_seconds:
+                matched_cluster = cluster
+                break
+
+        if matched_cluster:
+            # Merge into existing cluster
+            matched_cluster["members"].append(cand)
+            matched_cluster["signals"].add(cand["signal"])
+            # Expand boundaries slightly if needed, keeping duration 20s-42s
+            new_start = min(matched_cluster["clip_start"], cand["clip_start"])
+            new_end = max(matched_cluster["clip_end"], cand["clip_end"])
+            if (new_end - new_start) <= 42.0:
+                matched_cluster["clip_start"] = new_start
+                matched_cluster["clip_end"] = new_end
+            if cand.get("signal") == SIGNAL_HEATMAP:
+                matched_cluster["heatmap_value"] = max(
+                    matched_cluster.get("heatmap_value", 0.0),
+                    cand.get("heatmap_value", 0.0)
+                )
+            if "audio_peak_time" in cand:
+                matched_cluster["audio_spikes"].add(cand["audio_peak_time"])
+        else:
+            # Create a new event cluster anchor
+            event_clusters.append({
+                "clip_start": cand["clip_start"],
+                "clip_end": cand["clip_end"],
+                "anchor_cand": cand,
+                "members": [cand],
+                "signals": {cand["signal"]},
+                "heatmap_value": cand.get("heatmap_value", 0.0),
+                "audio_spikes": {cand["audio_peak_time"]} if "audio_peak_time" in cand else set(),
+                "primary_signal": cand["signal"],
+                "max_strength": cand.get("strength", 0.0),
+            })
+
+    # Build clean output pool
+    deduped: List[Dict[str, Any]] = []
+    for cl in event_clusters:
+        c_start = max(60.0, round(cl["clip_start"], 2))
+        c_end = min(duration, round(cl["clip_end"], 2))
+        c_dur = round(c_end - c_start, 2)
+        if c_dur < 18.0:
+            c_end = min(duration, c_start + 24.0)
+            c_dur = round(c_end - c_start, 2)
+        elif c_dur > 42.0:
+            c_end = min(duration, c_start + 36.0)
+            c_dur = round(c_end - c_start, 2)
+
+        sig_list = sorted(list(cl["signals"]))
+        anchor = cl["anchor_cand"]
+
+        deduped.append({
+            "clip_start": c_start,
+            "clip_end": c_end,
+            "duration": c_dur,
+            "signals": sig_list,
+            "signal_count": len(sig_list),
+            "primary_signal": cl["primary_signal"],
+            "max_strength": cl["max_strength"],
+            "heatmap_value": cl["heatmap_value"],
+            "audio_spikes": sorted(list(cl["audio_spikes"])),
+            "reason": (
+                f"Supported by {len(sig_list)} signal(s) [{', '.join(sig_list)}]: "
+                f"{anchor.get('reason', '')}"
+            ),
+        })
+
+    # Sort deduped candidates primarily by multi-signal consensus and heatmap/strength
+    deduped.sort(
+        key=lambda c: (
+            c["signal_count"],
+            c["heatmap_value"],
+            c["max_strength"],
+        ),
+        reverse=True,
+    )
+
+    return deduped[:target_max_pool]
+
+
+def score_candidate_pool(
+    candidates: List[Dict[str, Any]],
+    transcript_segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Runs full viral potential scoring and standalone comprehension scoring on candidate pool."""
+    scored = []
+
+    for cand in candidates:
+        c_start = float(cand["clip_start"])
+        c_end = float(cand["clip_end"])
+        c_dur = c_end - c_start
+
+        # Extract transcript in window
+        window_segs = [s for s in transcript_segments if c_start - 2.0 <= s.get("start", 0.0) <= c_end + 2.0]
+        transcript_text = " ".join(s.get("text", "") for s in window_segs)
+
+        # Compute heuristic viral score breakdown
+        h_eval = calculate_heuristic_viral_score(
+            transcript_text=transcript_text,
+            duration=c_dur,
+            audio_spike_count=len(cand.get("audio_spikes", [])),
+            has_heatmap=cand.get("heatmap_value", 0.0) > 0.0,
+            heatmap_val=cand.get("heatmap_value", 0.0),
+        )
+
+        base_score = float(h_eval.get("viral_score", 0.0))
+        breakdown = h_eval.get("breakdown", {})
+        standalone = float(breakdown.get("standalone_understanding", 6.0))
+
+        # Multi-Signal Consensus Bonus:
+        # A moment confirmed by 3+ independent signals gets a reliability boost!
+        consensus_bonus = 0.0
+        sig_count = cand.get("signal_count", 1)
+        if sig_count >= 4:
+            consensus_bonus = 4.0
+        elif sig_count == 3:
+            consensus_bonus = 2.5
+        elif sig_count == 2:
+            consensus_bonus = 1.0
+
+        final_score = min(100.0, base_score + consensus_bonus)
+
+        scored.append({
+            **cand,
+            "raw_score": round(final_score, 1),
+            "standalone_score": round(standalone, 1),
+            "breakdown": breakdown,
+            "transcript_text": transcript_text,
+        })
+
+    # Sort descending by composite viral score
+    scored.sort(key=lambda c: (c["raw_score"], c["standalone_score"]), reverse=True)
+    return scored
+
+
+def audit_candidate_duration(
+    start_sec: float,
+    end_sec: float,
+    transcript_segments: List[Dict[str, Any]],
+    max_audit_threshold: float = 35.0,
+    min_duration_floor: float = 16.0,
+) -> Dict[str, Any]:
+    """Performs an additional dead-time audit for candidates longer than 35s.
+
+    Checks:
+    - Does every section contribute to setup, escalation, or payoff?
+    - Can any section be removed without damaging comprehension?
+    - Is the hook immediate?
+    - Is there unnecessary walking, inventory management, silence, or repeated dialogue?
+
+    If meaningful content can be preserved in a shorter version, shortens it.
+    If 40+ seconds is genuinely required for the complete payoff, keeps it.
+    Does NOT shorten simply to hit a target duration.
+    """
+    orig_dur = round(end_sec - start_sec, 2)
+    if orig_dur <= max_audit_threshold:
+        return {
+            "revised_start": start_sec,
+            "revised_end": end_sec,
+            "original_duration": orig_dur,
+            "revised_duration": orig_dur,
+            "dead_time_removed": 0.0,
+            "audit_reason": "Duration <= 35s; story pacing is naturally compact.",
+        }
+
+    words_in_window = []
+    for s in transcript_segments:
+        for w in s.get("words", []):
+            w_s = float(w.get("start", 0.0))
+            if start_sec <= w_s <= end_sec + 1.0:
+                words_in_window.append(w)
+
+    if not words_in_window:
+        return {
+            "revised_start": start_sec,
+            "revised_end": end_sec,
+            "original_duration": orig_dur,
+            "revised_duration": orig_dur,
+            "dead_time_removed": 0.0,
+            "audit_reason": "No word timestamps available for dead-time audit.",
+        }
+
+    drama_triggers = [
+        "bounty", "check your", "went up", "175", "40", "mil", "million",
+        "drowning", "oxygen", "air", "wood", "door", "trapped", "trap",
+        "void", "mine down", "whoa", "wait", "no way", "oh my god", "bro",
+        "tp", "teleport", "cheater", "clutch", "die", "dead"
+    ]
+
+    # 1. Opening dead-time / pre-hook audit:
+    first_trigger_time = None
+    for w in words_in_window:
+        w_clean = re.sub(r"[^\w]", "", w.get("word", "").lower())
+        if any(t in w_clean for t in drama_triggers):
+            first_trigger_time = float(w.get("start", start_sec))
+            break
+
+    revised_start = start_sec
+    pre_hook_trimmed = 0.0
+    if first_trigger_time is not None:
+        delay = first_trigger_time - start_sec
+        # If there is >= 5.0s of unrelated chit-chat/filler before the inciting hook starts:
+        if delay >= 5.0:
+            candidate_start = max(start_sec, first_trigger_time - 1.5)
+            if (end_sec - candidate_start) >= min_duration_floor:
+                pre_hook_trimmed = candidate_start - start_sec
+                revised_start = round(candidate_start, 2)
+
+    # 2. Trailing dead-time / post-payoff audit:
+    words_after_rev_start = [w for w in words_in_window if float(w.get("start", 0.0)) >= revised_start]
+    last_trigger_time = None
+    for w in reversed(words_after_rev_start):
+        w_clean = re.sub(r"[^\w]", "", w.get("word", "").lower())
+        if any(t in w_clean for t in drama_triggers):
+            last_trigger_time = float(w.get("end", end_sec))
+            break
+
+    revised_end = end_sec
+    post_payoff_trimmed = 0.0
+    if last_trigger_time is not None:
+        trailing_slack = end_sec - last_trigger_time
+        if trailing_slack >= 4.0:
+            candidate_end = min(end_sec, last_trigger_time + 1.8)
+            if (candidate_end - revised_start) >= min_duration_floor:
+                post_payoff_trimmed = end_sec - candidate_end
+                revised_end = round(candidate_end, 2)
+
+    total_dead_time = round(pre_hook_trimmed + post_payoff_trimmed, 2)
+    revised_dur = round(revised_end - revised_start, 2)
+
+    reasons = []
+    if pre_hook_trimmed > 0.0:
+        reasons.append(f"Pruned {pre_hook_trimmed:.1f}s pre-hook filler to make hook immediate")
+    if post_payoff_trimmed > 0.0:
+        reasons.append(f"Trimmed {post_payoff_trimmed:.1f}s trailing dead air after narrative payoff")
+    if not reasons:
+        reasons.append("Audited: entire duration actively contributes to setup, escalation, and payoff")
+
+    return {
+        "revised_start": revised_start,
+        "revised_end": revised_end,
+        "original_duration": orig_dur,
+        "revised_duration": revised_dur,
+        "dead_time_removed": total_dead_time,
+        "audit_reason": "; ".join(reasons),
+    }
+
+
+def refine_top_k_candidates(
+    top_candidates: List[Dict[str, Any]],
+    transcript_segments: List[Dict[str, Any]],
+    top_k: int = 5,
+    stream_title: str = "",
+    used_titles: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Performs expensive refinement on the top-K candidates:
+
+    1. Precise hook onset optimization (Candidate A, B, C evaluation)
+    2. Story-driven end point optimization
+    3. Additional Dead-Time Audit (for clips > 35s)
+    4. Standalone re-evaluation
+    5. Information-gap curiosity title generation with anti-cannibalization check
+    """
+    refined_list = []
+    used_titles = list(used_titles) if used_titles else []
+
+    for cand in top_candidates[:top_k]:
+        raw_start = float(cand["clip_start"])
+        raw_end = float(cand["clip_end"])
+
+        # 1. Opening hook optimization
+        opening_eval = evaluate_opening_candidates(
+            candidate_window=(raw_start, raw_end),
+            transcript_segments=transcript_segments,
+            audio_spikes=cand.get("audio_spikes", []),
+        )
+        refined_start = float(opening_eval["selected_opening"]["start"])
+
+        # 2. Duration & story boundary optimization
+        window_words = []
+        for s in transcript_segments:
+            for w in s.get("words", []):
+                window_words.append(w)
+        _, refined_end = optimize_clip_duration(
+            start_sec=refined_start,
+            end_sec=raw_end,
+            words=window_words,
+        )
+
+        # 3. Dead-Time Audit for candidates > 35s
+        duration_audit = audit_candidate_duration(
+            start_sec=refined_start,
+            end_sec=refined_end,
+            transcript_segments=transcript_segments,
+            max_audit_threshold=35.0,
+        )
+        final_start = duration_audit["revised_start"]
+        final_end = duration_audit["revised_end"]
+        final_dur = duration_audit["revised_duration"]
+
+        # 4. Transcript excerpt and viral re-score on audited window
+        window_segs = [s for s in transcript_segments if final_start - 1.0 <= s.get("start", 0.0) <= final_end + 1.0]
+        refined_text = " ".join(s.get("text", "") for s in window_segs)
+
+        h_eval = calculate_heuristic_viral_score(
+            transcript_text=refined_text,
+            duration=final_dur,
+            audio_spike_count=len(cand.get("audio_spikes", [])),
+            has_heatmap=cand.get("heatmap_value", 0.0) > 0.0,
+            heatmap_val=cand.get("heatmap_value", 0.0),
+        )
+
+        final_score = float(h_eval["viral_score"])
+        # Add consensus bonus
+        sig_count = cand.get("signal_count", 1)
+        if sig_count >= 4:
+            final_score = min(100.0, final_score + 4.0)
+        elif sig_count == 3:
+            final_score = min(100.0, final_score + 2.5)
+        elif sig_count == 2:
+            final_score = min(100.0, final_score + 1.0)
+
+        breakdown = h_eval.get("breakdown", {})
+        standalone_score = float(breakdown.get("standalone_understanding", 6.0))
+
+        # 5. Curiosity-driven title generation with anti-cannibalization check
+        best_title, title_cands_list, _ = generate_event_aware_titles(
+            transcript_text=refined_text,
+            stream_title=stream_title,
+            visual_context=cand.get("reason", ""),
+            used_titles=used_titles,
+        )
+        title_strings = [
+            t["title"] if isinstance(t, dict) and "title" in t else str(t)
+            for t in title_cands_list
+        ]
+        if not title_strings:
+            title_strings = [best_title]
+
+        # Record title to prevent duplicates within this batch
+        if best_title not in used_titles:
+            used_titles.append(best_title)
+
+        refined_list.append({
+            **cand,
+            "refined_start": final_start,
+            "refined_end": final_end,
+            "duration": final_dur,
+            "original_duration": duration_audit["original_duration"],
+            "dead_time_removed": duration_audit["dead_time_removed"],
+            "audit_reason": duration_audit["audit_reason"],
+            "raw_score": round(final_score, 1),
+            "standalone_score": round(standalone_score, 1),
+            "selected_title": best_title,
+            "title_candidates": title_strings,
+            "opening_eval": opening_eval,
+            "transcript_text": refined_text,
+            "breakdown": h_eval,
+        })
+
+    refined_list.sort(key=lambda c: (c["raw_score"], c["standalone_score"]), reverse=True)
+    return refined_list
+
+
+def run_candidate_discovery_pipeline(
+    video_url: str,
+    ingestion: YouTubeIngestion,
+    audio_path: str,
+    duration: float,
+    video_path: Optional[str] = None,
+    min_start_time: float = 60.0,
+    stream_title: str = "",
+    used_titles: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Orchestrates the complete multi-signal candidate discovery, pool generation,
+    deduplication, full scoring, and top-K refinement.
+    """
+    print("\n--- [Candidate Discovery] Collecting Independent Signals ---")
+
+    # Signal 1: Heatmap Peaks
+    print("  * Signal 1: Extracting audience retention/replay heatmap peaks...")
+    heatmap_cands = detect_heatmap_signals(ingestion, min_start_time=min_start_time, top_n=35)
+    print(f"    -> {len(heatmap_cands)} heatmap candidate windows detected.")
+
+    # Signal 2: Audio Volume & Energy Spikes
+    print("  * Signal 2: Analyzing audio RMS envelope and energy spikes...")
+    audio_cands = detect_audio_spike_signals(audio_path, duration, min_start_time=min_start_time)
+    print(f"    -> {len(audio_cands)} audio spike candidate windows detected.")
+
+    # Signal 3-6: Transcript Signals
+    print("  * Signal 3-6: Fetching full-source transcript and scanning hooks/emotion...")
+    captions = fetch_source_captions(ingestion, video_url)
+    transcript_cands = []
+    if captions:
+        print(f"    -> Full transcript acquired ({len(captions)} segments).")
+        transcript_cands = detect_transcript_signals(captions, duration, min_start_time=min_start_time)
+        print(f"    -> {len(transcript_cands)} dialogue/emotion/hook candidate windows detected.")
+    else:
+        print("    -> YouTube auto-captions unavailable; will rely on audio/heatmap + local Whisper.")
+
+    # Signal 7: Visual Activity
+    visual_cands = []
+    if video_path and os.path.exists(video_path):
+        print("  * Signal 7: Scanning visual motion and scene changes...")
+        visual_cands = detect_visual_activity_signals(video_path, duration, min_start_time=min_start_time)
+        print(f"    -> {len(visual_cands)} visual activity windows detected.")
+
+    # Aggregate all raw candidate windows
+    all_raw = heatmap_cands + audio_cands + transcript_cands + visual_cands
+    print(f"\n[Candidate Pool] Total raw candidates discovered across all signals: {len(all_raw)}")
+
+    # Deduplicate and cluster into candidate pool (20-50 windows)
+    deduped_pool = cluster_and_deduplicate_candidates(
+        raw_candidates=all_raw,
+        duration=duration,
+        min_separation_seconds=22.0,
+        target_max_pool=50,
+    )
+    print(f"[Candidate Pool] Clustered into {len(deduped_pool)} deduplicated event windows.")
+
+    # If transcript was missing, transcribe slices for top candidates using Whisper
+    if not captions and deduped_pool:
+        from test_pipeline import transcribe_candidate_context_audio
+        print(f"  * Transcribing candidate windows with local Whisper...")
+        captions = transcribe_candidate_context_audio(
+            full_audio_path=audio_path,
+            candidates=deduped_pool[:25],
+            model_size="base",
+            context_buffer_sec=15.0,
+            max_candidates_to_transcribe=25,
+        )
+
+    # Score all candidates in the pool
+    print(f"\n[Candidate Pool] Scoring all {len(deduped_pool)} candidates...")
+    scored_pool = score_candidate_pool(deduped_pool, captions)
+
+    # Refine Top 10 candidates
+    print(f"[Top-K Refinement] Running boundary & title refinement on top 10 candidates...")
+    refined_top = refine_top_k_candidates(
+        scored_pool,
+        captions,
+        top_k=10,
+        stream_title=stream_title,
+        used_titles=used_titles,
+    )
+
+    # Select Best Candidate
+    best_candidate = refined_top[0] if refined_top else None
+
+    # Evaluate Quality Gate
+    # TEST_THRESHOLD = 75, PRODUCTION_THRESHOLD = 80, MIN_STANDALONE = 7.0
+    status = "REJECT"
+    if best_candidate:
+        score = best_candidate["raw_score"]
+        standalone = best_candidate["standalone_score"]
+        if score >= 80.0 and standalone >= 7.0:
+            status = "PRODUCTION_CANDIDATE"
+        elif 75.0 <= score < 80.0 and standalone >= 7.0:
+            status = "REVIEW_ONLY"
+        else:
+            status = "REJECT"
+
+    return {
+        "raw_candidate_count": len(all_raw),
+        "deduped_candidate_count": len(deduped_pool),
+        "scored_pool": scored_pool,
+        "refined_top_10": refined_top,
+        "best_candidate": best_candidate,
+        "production_status": status,
+        "transcript_segments": captions,
+    }

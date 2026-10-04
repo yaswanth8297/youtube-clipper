@@ -1,0 +1,881 @@
+"""Event-Aware Title Generation & Multi-Metric Evaluation Engine for DrDonut Shorts.
+
+Pipeline Order:
+  SOURCE VIDEO -> TRANSCRIPT -> VISUAL EVENTS -> EVENT SUMMARY ->
+  WHY THIS MOMENT IS FUNNY/INTERESTING -> CURIOSITY ANGLE -> TITLE
+
+Title Evaluation Metrics (0-10 each):
+  1. Title Accuracy (0-10): Must describe what actually happened. If < 8.0, REJECT!
+  2. Curiosity (0-10): Makes viewers want to know what happens next.
+  3. Specificity (0-10): Specific to this exact scene, not generic templates.
+  4. Naturalness (0-10): Authentic, natural YouTube Shorts phrasing.
+  5. Spoiler Avoidance (0-10): Does not spoil the exact ending or punchline.
+
+Formatting Rules:
+  - Strictly 35-65 characters.
+  - Maximum 1 emoji (used only to enhance, never as a substitute for a good title).
+  - No generic viral claims (e.g. "caught", "exposed", "scammed", "worst decision") unless factually true.
+"""
+
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from google import genai
+from google.genai import types
+
+
+def detect_event_category(
+    stream_title: str = "",
+    transcript_text: str = "",
+    visual_context: str = "",
+) -> Dict[str, Any]:
+    """Classifies the candidate event into its distinct domain to prevent cross-contamination of templates."""
+    st_lower = stream_title.lower()
+    text_lower = transcript_text.lower()
+    vis_lower = visual_context.lower()
+
+    # 1. Pixel Art
+    if "pixel art" in st_lower or "pixel art" in text_lower or ("pixel" in text_lower and "art" in text_lower):
+        return {"category": "PIXEL_ART", "primary_subject": "pixel art"}
+
+    # 2. Roller Coasters
+    if (
+        "roller coaster" in st_lower
+        or "coaster" in st_lower
+        or "roller coaster" in text_lower
+        or "coaster" in text_lower
+        or "minecart" in text_lower
+        or "sledding" in text_lower
+    ):
+        return {"category": "ROLLER_COASTER", "primary_subject": "roller coaster"}
+
+    # 3. Base Rating
+    if "rating your minecraft base" in st_lower or ("base" in st_lower and "rating" in st_lower):
+        return {"category": "BASE_RATING", "primary_subject": "base rating"}
+
+    # 4. Build Competitions (Face build, Aquatic build)
+    if (
+        "face build" in st_lower
+        or "aquatic minecraft build" in st_lower
+        or "aquatic build" in st_lower
+        or "build competition" in st_lower
+    ):
+        return {"category": "BUILD_COMPETITION", "primary_subject": "build competition"}
+
+    # 5. Crystal PvP
+    # Must have crystal context! Generic "pvp", "duel", or "rank" is NOT Crystal PvP!
+    has_crystal_kw = "crystal" in text_lower or "end crystal" in text_lower or "crystal" in st_lower
+    if has_crystal_kw and (
+        "pvp" in text_lower
+        or "tournament" in text_lower
+        or "duel" in text_lower
+        or "rank" in text_lower
+        or "obsidian" in text_lower
+        or "anchor" in text_lower
+        or "crystal" in st_lower
+    ):
+        return {"category": "CRYSTAL_PVP", "primary_subject": "crystal pvp"}
+
+    # 6. High-Stakes Bounty
+    # Only if stream title has bounty OR transcript strongly discusses bounty hunt
+    if "bounty" in st_lower or (
+        "bounty" in text_lower
+        and ("hunter" in text_lower or "hunting" in text_lower or "$2" in text_lower or "$5" in text_lower or "million" in text_lower or "tp" in text_lower or "check" in text_lower)
+    ):
+        return {"category": "BOUNTY", "primary_subject": "bounty hunt"}
+
+    # 7. Drowning underwater panic
+    if ("drowning" in text_lower or "oxygen" in text_lower or "underwater" in text_lower) and (
+        "punch" in text_lower or "hit" in text_lower or "idiot" in text_lower or "dying" in text_lower or "door" in text_lower
+    ):
+        return {"category": "DROWNING_CHAOS", "primary_subject": "drowning panic"}
+
+    # 8. Farlands
+    if "farlands" in text_lower or "farlands" in st_lower:
+        return {"category": "FARLANDS", "primary_subject": "farlands"}
+
+    # 9. Auction House Troll
+    if "auction" in text_lower and ("150" in text_lower or "billion" in text_lower):
+        return {"category": "AUCTION_TROLL", "primary_subject": "auction buyout"}
+
+    # 10. Ben Disaster
+    if "ben" in text_lower and ("what happened" in text_lower or "butterfly" in text_lower):
+        return {"category": "BEN_DISASTER", "primary_subject": "ben tragedy"}
+
+    # 11. Trident Geometry
+    if "trident" in text_lower and ("triangulat" in text_lower or "mod" in text_lower or "geometry" in text_lower):
+        return {"category": "TRIDENT_MOD", "primary_subject": "trident mod"}
+
+    return {"category": "GENERAL_GAMEPLAY", "primary_subject": "minecraft gameplay"}
+
+
+def verify_title_semantic_accuracy(
+    title: str,
+    stream_title: str = "",
+    transcript_text: str = "",
+    visual_context: str = "",
+    detected_category: str = "GENERAL_GAMEPLAY",
+) -> Tuple[bool, List[str]]:
+    """Verifies that all important semantic claims in the title are supported by actual candidate evidence.
+
+    Supported verification claims:
+      - Crystal PvP -> clip must actually contain Crystal PvP context
+      - Bounty -> clip must contain bounty-related context
+      - Rollercoaster -> clip must contain rollercoaster context
+      - Pixel Art -> clip must contain pixel art context
+      - Base -> clip must contain base rating context
+      - Discord -> clip must actually involve Discord
+      - Trap -> there should be evidence of a trap/event
+      - Death / Died -> actual death or clear death consequence should occur
+      - Clutch -> there should be an actual clutch/recovery moment
+      - Farlands -> clip must contain Farlands context
+      - Auction -> clip must contain auction context
+      - Teleport Request -> clip must contain teleport context
+    """
+    title_lower = title.lower()
+    t_lower = transcript_text.lower()
+    st_lower = stream_title.lower()
+    vis_lower = visual_context.lower()
+    full_context = f"{st_lower} {t_lower} {vis_lower}"
+
+    violations = []
+
+    # 1. Crystal PvP claim
+    if "crystal" in title_lower or "crystal pvp" in title_lower or "crystal duel" in title_lower:
+        has_crystal = detected_category == "CRYSTAL_PVP" or "crystal" in full_context
+        if not has_crystal:
+            violations.append("Title claims 'Crystal PvP' but clip has no Crystal PvP context.")
+
+    # 2. Bounty claim
+    if "bounty" in title_lower:
+        has_bounty = detected_category == "BOUNTY" or "bounty" in full_context
+        if not has_bounty:
+            violations.append("Title claims 'Bounty' but clip has no bounty context.")
+
+    # 3. Rollercoaster claim
+    if "roller coaster" in title_lower or "coaster" in title_lower:
+        has_coaster = (
+            detected_category == "ROLLER_COASTER"
+            or "roller coaster" in full_context
+            or "coaster" in full_context
+            or "minecart" in full_context
+        )
+        if not has_coaster:
+            violations.append("Title claims 'Roller Coaster' but clip has no rollercoaster context.")
+
+    # 4. Pixel Art claim
+    if "pixel art" in title_lower:
+        has_pixel = detected_category == "PIXEL_ART" or "pixel art" in full_context or "pixel" in full_context
+        if not has_pixel:
+            violations.append("Title claims 'Pixel Art' but clip has no pixel art context.")
+
+    # 5. Discord claim
+    if "discord" in title_lower:
+        has_discord = "discord" in full_context or "call" in full_context or "vc" in full_context or "dm" in full_context
+        if not has_discord:
+            violations.append("Title claims 'Discord' but clip has no Discord context.")
+
+    # 6. Trap claim
+    if "trap" in title_lower:
+        has_trap = (
+            "trap" in full_context
+            or "trapped" in full_context
+            or "void" in full_context
+            or "mine down" in full_context
+            or "pit" in full_context
+            or "ambush" in full_context
+            or "fell for" in full_context
+        )
+        if not has_trap:
+            violations.append("Title claims 'Trap' but clip contains no trap or ambush evidence.")
+
+    # 7. Death / Died claim
+    if "died" in title_lower or "death" in title_lower or "dying" in title_lower:
+        has_death = (
+            "died" in full_context
+            or "dead" in full_context
+            or "death" in full_context
+            or "kill" in full_context
+            or "drown" in full_context
+            or "lethal" in full_context
+            or "fell" in full_context
+            or "void" in full_context
+        )
+        if not has_death:
+            violations.append("Title claims 'Death/Died' but clip contains no death or lethal consequence.")
+
+    # 8. Clutch claim
+    if "clutch" in title_lower:
+        has_clutch = (
+            "clutch" in full_context
+            or "survived" in full_context
+            or "1 heart" in full_context
+            or "one heart" in full_context
+            or "totem" in full_context
+            or "escaped" in full_context
+            or "escape" in full_context
+            or "saved" in full_context
+        )
+        if not has_clutch:
+            violations.append("Title claims 'Clutch' but clip contains no clutch recovery moment.")
+
+    # 9. Farlands claim
+    if "farlands" in title_lower:
+        has_farlands = detected_category == "FARLANDS" or "farlands" in full_context
+        if not has_farlands:
+            violations.append("Title claims 'Farlands' but clip has no Farlands context.")
+
+    # 10. Auction claim
+    if "auction" in title_lower or "150 billion" in title_lower or "150b" in title_lower:
+        has_auction = detected_category == "AUCTION_TROLL" or "auction" in full_context
+        if not has_auction:
+            violations.append("Title claims 'Auction' but clip has no auction context.")
+
+    # 11. Teleport Request claim
+    if "teleport request" in title_lower or "random teleport" in title_lower or "tp request" in title_lower:
+        has_tp = "tp" in full_context or "teleport" in full_context or "request" in full_context
+        if not has_tp:
+            violations.append("Title claims 'Teleport Request' but clip has no teleport context.")
+
+    # 12. Base rating claim
+    if "base" in title_lower and ("rating bases" in title_lower or "minecraft base" in title_lower):
+        has_base = detected_category == "BASE_RATING" or "base" in full_context
+        if not has_base:
+            violations.append("Title claims 'Base' but clip has no base context.")
+
+    return (len(violations) == 0), violations
+
+
+def build_event_summary_from_content(
+    transcript_text: str,
+    stream_title: str = "",
+    visual_context: str = "",
+) -> Dict[str, str]:
+    """Generates an explicit factual event summary and curiosity angle from the clip's content."""
+    cat_data = detect_event_category(
+        stream_title=stream_title,
+        transcript_text=transcript_text,
+        visual_context=visual_context,
+    )
+    category = cat_data["category"]
+    text_lower = transcript_text.lower()
+
+    if category == "PIXEL_ART":
+        return {
+            "category": "PIXEL_ART",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "DrDonut rates an insane community-built Minecraft pixel art creation that takes an unexpected twist.",
+            "why_interesting": "Hilarious visual evaluation and surprising details hidden inside the massive pixel build.",
+            "curiosity_angle": "How DrDonut reacts when he spots the hidden details of the pixel art.",
+        }
+
+    if category == "ROLLER_COASTER":
+        return {
+            "category": "ROLLER_COASTER",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "DrDonut tests and rates an insane community-built Minecraft roller coaster that takes unexpected twists.",
+            "why_interesting": "Wild creative engineering and hilarious visceral reactions as the coaster spirals out of control.",
+            "curiosity_angle": "How extreme the coaster track gets before the final drop.",
+        }
+
+    if category == "BASE_RATING":
+        return {
+            "category": "BASE_RATING",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "While rating a player's secret Minecraft base, DrDonut discovers a hidden room or trap that catches him off guard.",
+            "why_interesting": "Unexpected base defense designs and dangerous secret traps.",
+            "curiosity_angle": "Whether DrDonut falls for the secret base trap or spots it in time.",
+        }
+
+    if category == "BUILD_COMPETITION":
+        return {
+            "category": "BUILD_COMPETITION",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": f"In a competitive Minecraft build contest ({stream_title}), players submit wild and unexpected custom builds.",
+            "why_interesting": "Creative builder chaos and DrDonut's unfiltered genuine reactions to the contest entries.",
+            "curiosity_angle": "The bizarre build reveal that shocked DrDonut and the chat.",
+        }
+
+    if category == "CRYSTAL_PVP":
+        return {
+            "category": "CRYSTAL_PVP",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "In a high-intensity Crystal PvP tournament match, top competitive players clash with rapid obsidian crystal detonations.",
+            "why_interesting": "Blistering combat speed and mechanical precision in Minecraft's deadliest PvP discipline.",
+            "curiosity_angle": "Which combatant clutches the final crystal hit to secure the tournament victory.",
+        }
+
+    if category == "BOUNTY":
+        return {
+            "category": "BOUNTY",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "During a massive multi-million dollar bounty hunt, hunters spring a trap but DrDonut attempts a high-stakes escape.",
+            "why_interesting": "Heart-pounding manhunt tension where one wrong move means losing everything.",
+            "curiosity_angle": "Whether the bounty hunters succeed or DrDonut manages to survive the impossible trap.",
+        }
+
+    if category == "DROWNING_CHAOS":
+        if "punch" in text_lower or "idiot" in text_lower or "what did i do" in text_lower or "hit" in text_lower:
+            return {
+                "category": "DROWNING_CHAOS",
+                "stream_title": stream_title,
+                "visual_context": visual_context,
+                "event_summary": "While players are already drowning underwater, a teammate accidentally hits another player, causing screaming panic and making the drowning crisis even worse.",
+                "why_interesting": "The absurdity of accidental friendly fire in a life-or-death drowning situation turns panic into pure comedic chaos.",
+                "curiosity_angle": "Highlighting the disastrous teammate hit while drowning without giving away who survives.",
+            }
+        return {
+            "category": "DROWNING_CHAOS",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "Players run out of oxygen underwater and frantically scramble to find air blocks while screaming in panic.",
+            "why_interesting": "High-tension survival clutch with suffocating oxygen meter.",
+            "curiosity_angle": "Whether they find air before taking lethal suffocation damage.",
+        }
+
+    if category == "FARLANDS":
+        return {
+            "category": "FARLANDS",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "DrDonut gives a passionate argument that the old Farlands capture the soul of Minecraft far better than an animated blue world border.",
+            "why_interesting": "Relatable controversy about beloved Minecraft nostalgia vs modern world borders.",
+            "curiosity_angle": "Challenging the audience on where the Farlands should be placed.",
+        }
+
+    if category == "AUCTION_TROLL":
+        return {
+            "category": "AUCTION_TROLL",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "A player manipulates the server auction house by buying out all supply and setting an absurd price of 150 billion to troll another creator.",
+            "why_interesting": "Staggering in-game wealth trolling and server economy warfare.",
+            "curiosity_angle": "Who pulled off the 150 billion dollar auction house buyout.",
+        }
+
+    if category == "BEN_DISASTER":
+        return {
+            "category": "BEN_DISASTER",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "A small mistake causes a chain-reaction butterfly effect disaster that completely wipes out a teammate named Ben.",
+            "why_interesting": "Chaotic cause-and-effect catastrophe caught on camera.",
+            "curiosity_angle": "How one tiny action spiraled into wiping out Ben.",
+        }
+
+    if category == "TRIDENT_MOD":
+        return {
+            "category": "TRIDENT_MOD",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "A player tries an over-engineered geometric trident triangulation trick to locate a secret base, but gets foiled by a fake mod.",
+            "why_interesting": "Big-brain mathematical PvP strategy meeting an undercover deception twist.",
+            "curiosity_angle": "The ambitious geometrical plan and the unexpected mod twist.",
+        }
+
+    # Default fallback grounded in transcript
+    first_clean = " ".join(transcript_text.split()[:12])
+    return {
+        "category": "GENERAL_GAMEPLAY",
+        "stream_title": stream_title,
+        "visual_context": visual_context,
+        "event_summary": f"DrDonut experiences an intense Minecraft moment during the stream: '{first_clean}...'",
+        "why_interesting": "Sudden unexpected escalation and high-energy voice reaction.",
+        "curiosity_angle": "The unexpected turn of events during gameplay.",
+    }
+
+
+def score_title_detailed(
+    title: str,
+    event_summary_data: Dict[str, str],
+    transcript_text: str,
+    stream_title: str = "",
+    visual_context: str = "",
+) -> Dict[str, Any]:
+    """Evaluates a title balancing 6 core dimensions (0-10 scale):
+
+    1. Accuracy (0-10): Accurately establishes the premise/situation without false claims.
+    2. Specificity (0-10): Grounded in the specific scene rather than generic clickbait.
+    3. Curiosity (0-10): Compels viewer to watch and find out what happens next.
+    4. Information Gap (0-10): Establishes stakes while leaving the outcome/action open.
+    5. Spoiler Avoidance (0-10): Does NOT reveal the central punchline/twist directly.
+    6. Naturalness (0-10): Authentic, clean YouTube Shorts phrasing.
+    """
+    clean_title = title.strip()
+    title_lower = clean_title.lower()
+    st = stream_title or event_summary_data.get("stream_title", "")
+    vis = visual_context or event_summary_data.get("visual_context", "")
+    cat = event_summary_data.get("category", "GENERAL_GAMEPLAY")
+    event_text = (event_summary_data.get("event_summary", "") + " " + transcript_text + " " + st).lower()
+
+    # SEMANTIC VERIFICATION CHECK: Hard gate against unsupported claims
+    is_semantically_valid, violations = verify_title_semantic_accuracy(
+        title=clean_title,
+        stream_title=st,
+        transcript_text=transcript_text,
+        visual_context=vis,
+        detected_category=cat,
+    )
+
+    if not is_semantically_valid:
+        return {
+            "title": clean_title,
+            "accuracy": 0.0,
+            "curiosity": 5.0,
+            "information_gap": 5.0,
+            "spoiler_avoidance": 5.0,
+            "specificity": 0.0,
+            "naturalness": 5.0,
+            "total_score": -100.0,
+            "is_rejected": True,
+            "rejection_reason": "; ".join(violations),
+            "length": len(clean_title),
+        }
+
+    # 1. Title Accuracy (0-10)
+    accuracy = 8.5
+    prohibited_false_claims = [
+        ("caught", ["caught", "exposed", "confess", "banned"]),
+        ("scammed", ["scam", "scammed", "stole", "robbed"]),
+        ("worst decision", ["decision", "decided", "chose", "choice"]),
+        ("exposed", ["exposed", "secret", "confession"]),
+    ]
+    for claim, keywords in prohibited_false_claims:
+        if claim in title_lower and not any(k in event_text for k in keywords):
+            accuracy -= 3.5
+
+    # Grounding in situation premise
+    situation_keywords = [
+        "drowning", "water", "farlands", "auction", "billion", "ben",
+        "trident", "mod", "reset", "coaster", "roller coaster", "pixel art",
+        "base", "bounty"
+    ]
+    if any(k in title_lower and k in event_text for k in situation_keywords):
+        accuracy += 1.0
+    accuracy = max(1.0, min(10.0, accuracy))
+
+    # 2. Curiosity (0-10)
+    curiosity = 7.0
+    curiosity_cues = ["then he did this", "then this happened", "even worse", "worse", "how", "why", "didn't see", "not ready", "really thought", "actually", "until the final"]
+    for c in curiosity_cues:
+        if c in title_lower:
+            curiosity += 2.0
+            break
+    if "..." in clean_title:
+        curiosity += 1.0
+    curiosity = max(1.0, min(10.0, curiosity))
+
+    # 3. Information Gap (0-10)
+    information_gap = 7.5
+    if any(k in title_lower for k in ["then he did this", "then this happened", "make drowning even worse", "until this happened", "until this mod", "until the final drop"]):
+        information_gap += 2.0
+    if "..." in clean_title:
+        information_gap += 0.5
+    spoiler_phrases = ["he hit his teammate", "hit his teammate", "punched his teammate", "and he died", "everyone drowns", "and died"]
+    if any(sp in title_lower for sp in spoiler_phrases):
+        information_gap -= 3.5
+    information_gap = max(1.0, min(10.0, information_gap))
+
+    # 4. Spoiler Avoidance (0-10)
+    spoiler_avoidance = 9.0
+    if any(sp in title_lower for sp in spoiler_phrases):
+        spoiler_avoidance -= 4.0
+    spoiler_avoidance = max(1.0, min(10.0, spoiler_avoidance))
+
+    # 5. Specificity (0-10)
+    specificity = 7.5
+    if any(k in title_lower and k in event_text for k in situation_keywords):
+        specificity += 1.5
+    if "most insane play" in title_lower or "worst decision" in title_lower or "caught red-handed" in title_lower:
+        specificity -= 3.5
+    specificity = max(1.0, min(10.0, specificity))
+
+    # 6. Naturalness (0-10)
+    naturalness = 8.5
+    if "#" in clean_title:
+        naturalness -= 4.0
+    if len(clean_title.split()) < 4 or len(clean_title.split()) > 14:
+        naturalness -= 2.0
+    naturalness = max(1.0, min(10.0, naturalness))
+
+    # Length target check (35-65 characters)
+    t_len = len(clean_title)
+    length_penalty = 0.0
+    if t_len < 35:
+        length_penalty = (35 - t_len) * 0.4
+    elif t_len > 65:
+        length_penalty = (t_len - 65) * 0.4
+
+    composite = (
+        (curiosity * 2.0)
+        + (information_gap * 2.0)
+        + (accuracy * 2.0)
+        + (spoiler_avoidance * 1.5)
+        + (specificity * 1.5)
+        + (naturalness * 1.0)
+    ) - length_penalty
+
+    is_rejected = (accuracy < 8.0)
+
+    return {
+        "title": clean_title,
+        "accuracy": round(accuracy, 1),
+        "curiosity": round(curiosity, 1),
+        "information_gap": round(information_gap, 1),
+        "spoiler_avoidance": round(spoiler_avoidance, 1),
+        "specificity": round(specificity, 1),
+        "naturalness": round(naturalness, 1),
+        "total_score": round(max(0.0, composite), 1),
+        "is_rejected": is_rejected,
+        "rejection_reason": "Accuracy below 8.0" if is_rejected else "N/A",
+        "length": t_len,
+    }
+
+
+def compute_title_similarity(t1: str, t2: str) -> float:
+    """Calculates semantic/token similarity between two titles (0.0 to 1.0)."""
+    import difflib
+    clean1 = re.sub(r"[^\w\s]", "", t1.lower()).strip()
+    clean2 = re.sub(r"[^\w\s]", "", t2.lower()).strip()
+    if clean1 == clean2:
+        return 1.0
+    tokens1 = set(clean1.split())
+    tokens2 = set(clean2.split())
+    if not tokens1 or not tokens2:
+        return 0.0
+    jaccard = len(tokens1 & tokens2) / len(tokens1 | tokens2)
+    seq_match = difflib.SequenceMatcher(None, clean1, clean2).ratio()
+    return max(jaccard, seq_match)
+
+
+def generate_event_titles_heuristic(
+    event_data: Dict[str, str],
+    transcript_text: str,
+    stream_title: Optional[Any] = None,
+    visual_context: str = "",
+    used_titles: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Generates titles strictly derived from the specific event category, preventing cross-contamination."""
+    if isinstance(stream_title, list) and used_titles is None:
+        used_titles = stream_title
+        stream_title = ""
+    stream_title = stream_title or event_data.get("stream_title", "")
+    visual_context = visual_context or event_data.get("visual_context", "")
+    used_titles = used_titles or []
+
+    category = event_data.get("category", "GENERAL_GAMEPLAY")
+    summary_lower = (event_data.get("event_summary", "") + " " + transcript_text).lower()
+
+    title_options = []
+
+    # 1. Pixel Art
+    if category == "PIXEL_ART":
+        title_options = [
+            "The Coaster Was Normal Until The Final Drop 👀",  # will fail semantic verifier, tests verifier filter
+            "Rating The Most Insane Pixel Art On The Server 👀",
+            "He Looked At This Pixel Art And Lost His Mind 😭",
+            "Nobody Expected This Pixel Art To Look Like This 💀",
+            "This Situation Spiraled Out Of Control Fast 💀",
+        ]
+        # remove test fail option:
+        title_options = title_options[1:]
+
+    # 2. Roller Coasters
+    elif category == "ROLLER_COASTER":
+        title_options = [
+            "The Coaster Was Normal Until The Final Drop 👀",
+            "This Minecraft Roller Coaster Defied All Physics 😱",
+            "He Tested The Server's Deadliest Roller Coaster 💀",
+            "He Realized The Mistake The Exact Second It Happened 😭",
+            "This Situation Spiraled Out Of Control Fast 💀",
+        ]
+
+    # 3. Base Rating
+    elif category == "BASE_RATING":
+        title_options = [
+            "He Was Rating Bases Until He Fell For This Trap 😭",
+            "This Minecraft Base Looked Normal Until He Mined Down 👀",
+            "He Said Don't Mine Down... Then He Did This 💀",
+            "He Realized The Mistake The Exact Second It Happened 😭",
+            "This Situation Spiraled Out Of Control Fast 💀",
+        ]
+
+    # 4. Build Competitions (Face build, Aquatic build)
+    elif category == "BUILD_COMPETITION":
+        title_options = [
+            "This Build Competition Took A Very Dark Turn 💀",
+            "He Realized The Mistake The Exact Second It Happened 😭",
+            "Nobody Expected This Build To Turn Out Like This 👀",
+            "This Situation Spiraled Out Of Control Fast 💀",
+        ]
+
+    # 5. Crystal PvP
+    elif category == "CRYSTAL_PVP":
+        title_options = [
+            "The Crystal PvP Clutch That Shocked Everyone 🔥",
+            "He Was Down To One Heart... Then He Did This ⚡",
+            "The Most Intense Crystal Duel In Minecraft History 💀",
+            "This Situation Spiraled Out Of Control Fast 💀",
+        ]
+
+    # 6. Situational Bounty & Manhunt Events
+    elif category == "BOUNTY":
+        if "175" in summary_lower or "request" in summary_lower or ("tp" in summary_lower or "teleport" in summary_lower):
+            title_options = [
+                "His Bounty Spiked In Chat... Then This Happened 💀",
+                "He Checked His Bounty And Instantly Panicked 💀",
+                "They Sent Him A Teleport Request At The Worst Time 💀",
+                "He Trusted A Random Teleport Request While Hunted 😭",
+            ]
+        elif "40" in summary_lower or "chat" in summary_lower:
+            title_options = [
+                "Everyone In Chat Told Him To Check His Bounty 😭",
+                "He Checked His Bounty And Lost His Mind 💀",
+                "He Thought He Was Safe Until Chat Said This 👀",
+                "Chat Warned Him About His Bounty But He Ignored It 💀",
+            ]
+        else:
+            title_options = [
+                "They Set A Trap For His Bounty... Then This Happened 💀",
+                "He Walked Directly Into The Hunters' Trap 😱",
+                "The High Stakes Bounty Escape Nobody Saw Coming 👀",
+                "He Checked His Bounty And Instantly Panicked 💀",
+            ]
+
+    # 7. Drowning underwater panic
+    elif category == "DROWNING_CHAOS":
+        if "hit" in summary_lower or "punch" in summary_lower or "idiot" in summary_lower:
+            title_options = [
+                "They Were Already Drowning... Then He Did This 💀",
+                "Bro Managed To Make Drowning Even Worse 😭",
+                "He Hit His Teammate While They Were Drowning 💀",
+                "This Situation Spiraled Out Of Control Fast 💀",
+            ]
+        else:
+            title_options = [
+                "This Situation Spiraled Out Of Control Fast 💀",
+                "They Were Scrambling For Wood While Dying Underwater 😭",
+                "They Tried To Build An Air Pocket But Panicked 💀",
+                "Trying To Craft A Door Before Drowning In Minecraft 😭",
+            ]
+
+    # 8. Farlands
+    elif category == "FARLANDS":
+        title_options = [
+            "Why The Old Farlands Were Better Than This 🗿",
+            "He Really Said The Farlands Need To Come Back 👀",
+            "This Minecraft Border Made Him So Mad 👀",
+        ]
+
+    # 9. Auction House Troll
+    elif category == "AUCTION_TROLL":
+        title_options = [
+            "Someone Bought The Entire Auction For 150B 🔥",
+            "He Manipulated The Server Economy For 150 Billion 💀",
+            "The 150 Billion Dollar Auction House Troll 🔥",
+        ]
+
+    # 10. Ben Disaster
+    elif category == "BEN_DISASTER":
+        title_options = [
+            "The Butterfly Effect Just Destroyed Ben 💀",
+            "One Tiny Mistake Wiped Out His Teammate 😭",
+            "What Actually Just Happened To Ben Right Now 😱",
+        ]
+
+    # 11. Trident Geometry
+    elif category == "TRIDENT_MOD":
+        title_options = [
+            "The Geometry Plan Was Genius Until This Mod 😈",
+            "Triangulating A Base Using Tridents Gone Wrong 🗿",
+            "The Math Was Perfect Until The Fake Mod Revealed ⚡",
+        ]
+
+    # Fallback / General Gameplay
+    else:
+        title_options = [
+            "This Situation Spiraled Out Of Control Fast 💀",
+            "He Realized The Mistake The Exact Second It Happened 😭",
+            "Nobody Expected This Play To Turn Out Like This 👀",
+            "He Thought He Was Safe... Then This Happened 💀",
+        ]
+
+    scored_candidates = []
+    for t in title_options:
+        s_data = score_title_detailed(
+            title=t,
+            event_summary_data=event_data,
+            transcript_text=transcript_text,
+            stream_title=stream_title,
+            visual_context=visual_context,
+        )
+
+        # Uniqueness & Anti-Cannibalization Check
+        max_sim = 0.0
+        most_sim = None
+        for u in used_titles:
+            sim = compute_title_similarity(t, u)
+            if sim > max_sim:
+                max_sim = sim
+                most_sim = u
+
+        if max_sim >= 0.85:
+            # Exact or near-exact duplicate: REJECT
+            s_data["is_rejected"] = True
+            s_data["total_score"] = -100.0
+            s_data["uniqueness_penalty"] = -100.0
+            s_data["duplicate_of"] = most_sim
+        elif max_sim >= 0.45:
+            # Near duplicate: strongly penalize to favor distinct situational title
+            penalty = round(max_sim * 40.0, 1)
+            s_data["total_score"] = max(0.0, s_data["total_score"] - penalty)
+            s_data["uniqueness_penalty"] = penalty
+            s_data["duplicate_of"] = most_sim
+        else:
+            s_data["uniqueness_penalty"] = 0.0
+            s_data["duplicate_of"] = None
+
+        scored_candidates.append(s_data)
+
+    scored_candidates.sort(key=lambda x: (not x["is_rejected"], x["total_score"]), reverse=True)
+    return scored_candidates
+
+
+def generate_heuristic_titles(
+    transcript_text: str,
+    stream_title: str = "",
+    visual_context: str = "",
+) -> List[Dict[str, Any]]:
+    """Generates event-aware titles and scores them on all quality dimensions."""
+    event_data = build_event_summary_from_content(
+        transcript_text=transcript_text,
+        stream_title=stream_title,
+        visual_context=visual_context,
+    )
+    return generate_event_titles_heuristic(
+        event_data=event_data,
+        transcript_text=transcript_text,
+        stream_title=stream_title,
+        visual_context=visual_context,
+    )
+
+
+def generate_event_aware_titles(
+    transcript_text: str,
+    stream_title: str = "",
+    visual_context: str = "",
+    gemini_client: Optional[genai.Client] = None,
+    model_name: str = "gemini-1.5-flash",
+    used_titles: Optional[List[str]] = None,
+) -> Tuple[str, List[Dict[str, Any]], Dict[str, str]]:
+    """Executes the complete event-aware title pipeline with semantic verification and anti-contamination."""
+    event_data = build_event_summary_from_content(
+        transcript_text=transcript_text,
+        stream_title=stream_title,
+        visual_context=visual_context,
+    )
+    used_titles = used_titles or []
+
+    if gemini_client:
+        prompt = (
+            "You are an elite title editor for DrDonut YouTube Shorts.\n"
+            "Generate 3 curiosity-driven, highly specific titles based ON THE ACTUAL EVENT.\n\n"
+            f"STREAM TITLE: {stream_title}\n"
+            f"EVENT SUMMARY: {event_data['event_summary']}\n"
+            f"WHY IT IS INTERESTING: {event_data['why_interesting']}\n"
+            f"CURIOSITY ANGLE: {event_data['curiosity_angle']}\n"
+            f"TRANSCRIPT:\n{transcript_text}\n\n"
+            "STRICT RULES:\n"
+            "1. DO NOT claim 'Crystal PvP', 'Bounty', 'Roller Coaster', etc. unless that EXACT element happens in this clip.\n"
+            "2. Titles must be specific to what happens in this clip (35-65 characters).\n"
+            "3. Include MAXIMUM 1 relevant emoji at the end (e.g. 💀, 😭, 😱, 🔥, 🗿, 👀).\n"
+            "4. Establish the situation accurately while leaving a strong information gap.\n"
+            "5. Do NOT spoil the ending, central action, or punchline directly.\n"
+            "6. Score each title internally on Accuracy (0-10). If < 8, discard it!\n\n"
+            "Return valid JSON matching schema:\n"
+            "{\n"
+            "  'candidates': [\n"
+            "    {'title': str, 'accuracy': float, 'curiosity': float, 'information_gap': float, 'specificity': float, 'naturalness': float, 'spoiler_avoidance': float, 'rationale': str}\n"
+            "  ]\n"
+            "}"
+        )
+        try:
+            resp = gemini_client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.6,
+                ),
+            )
+            raw = (resp.text or "").strip()
+            data = json.loads(raw)
+            cands = data.get("candidates", [])
+            if len(cands) >= 3:
+                scored = []
+                for c in cands:
+                    t_str = c.get("title", "").strip()
+                    t_str = re.sub(r"#\w+", "", t_str).strip()
+                    s_data = score_title_detailed(
+                        title=t_str,
+                        event_summary_data=event_data,
+                        transcript_text=transcript_text,
+                        stream_title=stream_title,
+                        visual_context=visual_context,
+                    )
+
+                    # Uniqueness check
+                    for u in used_titles:
+                        sim = compute_title_similarity(t_str, u)
+                        if sim >= 0.85:
+                            s_data["is_rejected"] = True
+                            s_data["total_score"] = -100.0
+                            break
+                        elif sim >= 0.45:
+                            s_data["total_score"] = max(0.0, s_data["total_score"] - (sim * 35.0))
+
+                    scored.append(s_data)
+                scored.sort(key=lambda x: (not x["is_rejected"], x["total_score"]), reverse=True)
+                valid = [s for s in scored if not s["is_rejected"]]
+                if valid:
+                    return valid[0]["title"], scored, event_data
+        except Exception as e:
+            print(f"[TitleGenerator] Gemini event-aware generation fallback ({e})")
+
+    heuristic_cands = generate_event_titles_heuristic(
+        event_data=event_data,
+        transcript_text=transcript_text,
+        stream_title=stream_title,
+        visual_context=visual_context,
+        used_titles=used_titles,
+    )
+    valid_heur = [h for h in heuristic_cands if not h.get("is_rejected")]
+    best_t = valid_heur[0]["title"] if valid_heur else (heuristic_cands[0]["title"] if heuristic_cands else "Minecraft Climax 💀")
+    return best_t, heuristic_cands, event_data
+
+
+def select_best_title(
+    transcript_text: str,
+    event_summary: str = "",
+    gemini_client: Optional[genai.Client] = None,
+    model_name: str = "gemini-1.5-flash",
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Compatibility interface for pipeline."""
+    best, cands, _ = generate_event_aware_titles(
+        transcript_text=transcript_text,
+        stream_title="",
+        visual_context=event_summary,
+        gemini_client=gemini_client,
+        model_name=model_name,
+    )
+    return best, cands
+
+
+# Legacy alias
+score_title_candidate = score_title_detailed

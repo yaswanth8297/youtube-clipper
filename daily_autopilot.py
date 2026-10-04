@@ -31,6 +31,7 @@ import yt_dlp  # type: ignore
 
 from test_pipeline import cleanup_downloads_dir, run_pipeline
 from ingestion import get_configured_ingestion
+from feedback_loop import sync_channel_learning_loop
 
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
@@ -670,6 +671,12 @@ def run_daily_autopilot(
         print(f"[Autopilot] Source stream '{target_vid_id}' was NOT marked as processed due to run failure.")
 
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
+
+    # Automatically trigger channel learning loop & velocity tracking
+    try:
+        sync_channel_learning_loop()
+    except Exception as e:
+        print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
 
     print("\n" + "=" * 80)
     print(f"  AUTOPILOT COMPLETE: {len(published_shorts)} SHORT(S) PUBLISHED")

@@ -19,8 +19,8 @@ def format_ass_timestamp(seconds: float) -> str:
 def create_ass_header(
     font_name: str = "Arial",
     font_size: int = 72,
-    margin_v: int = 630,
-    alignment: Optional[int] = None,
+    margin_v: int = 460,
+    alignment: Optional[int] = 2,
 ) -> str:
     """Generates ASS v4.00+ header and styles for 1080x1920 vertical shorts.
 
@@ -28,12 +28,9 @@ def create_ass_header(
       - Primary text: White (&H00FFFFFF&)
       - Karaoke / Active: Bright Yellow (&H0000FFFF&)
       - Outline: Solid Black (&H00000000&)
-      - Alignment: 2 (Bottom-Center) or 8 (Top-Center) for divider seam bridging.
+      - Alignment: 2 (Bottom-Center), MarginV ≈ 460 (Smart lower-middle placement).
     """
-    if alignment is None:
-        # In ASS styles, alignment 8 (Top-Center) measures MarginV from the top edge.
-        # MarginV ≈ 630 places the text directly over the Y=680 divider seam bridging the two segments.
-        alignment = 8 if (550 <= margin_v <= 700) else 2
+    target_align = alignment if alignment is not None else 2
 
     return f"""[Script Info]
 ScriptType: v4.00+
@@ -44,7 +41,7 @@ Collisions: Normal
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,5,2,{alignment},40,40,{margin_v},1
+Style: Default,{font_name},{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,5,2,{target_align},40,40,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -57,8 +54,8 @@ def generate_ass_subtitles(
     model_size: str = "base",
     words_per_chunk: int = 4,
     max_pause_gap: float = 1.2,
-    margin_v: int = 630,
-    alignment: Optional[int] = None,
+    margin_v: int = 460,
+    alignment: Optional[int] = 2,
     font_size: int = 72,
 ) -> str:
     """Transcribes audio from video and creates dynamic karaoke-style ASS subtitles.

@@ -1,0 +1,121 @@
+{
+  "channel": "@dr.donut_clipzzz",
+  "last_updated": "2026-10-03T14:13:48.157720+00:00",
+  "total_uploads_analyzed": 85,
+  "videos_over_1k": 23,
+  "benchmarks": {
+    "max_views": 27888,
+    "top_tier_views_threshold": 5000,
+    "high_tier_views_threshold": 1000,
+    "early_velocity_threshold_views_per_hour": 180.0,
+    "fast_velocity_count": 4
+  },
+  "winning_patterns": [
+    {
+      "category": "MINECRAFT_DEBATE_OR_FEATURE",
+      "description": "Controversial takes on Minecraft mechanics, world limits (Farlands 12M vs 30M), game features.",
+      "top_example_title": "Why Did What Are They Testing... 👀",
+      "top_example_views": 27888,
+      "hook_style": "Immediate controversial opinion or provocative question ('Farlands just capture the soul...')",
+      "payoff_style": "Call to audience debate ('Who agrees?'), strong stance",
+      "weight_boost": 1.35
+    },
+    {
+      "category": "SMP_SCAM_OR_ECONOMY_TROLL",
+      "description": "Crazy auction house plays, absurd money sums, market manipulation on SMP servers.",
+      "top_example_title": "150 Billion Dollars Did Someone Do... 🔥",
+      "top_example_views": 13610,
+      "hook_style": "Staggering high-stakes number or immediate shock ('$150 Billion Dollars?! Did someone do that?')",
+      "payoff_style": "Revealing the mastermind troll or hilarious consequence",
+      "weight_boost": 1.3
+    },
+    {
+      "category": "PANIC_FAIL_OR_UNEXPECTED_DISASTER",
+      "description": "Sudden catastrophic Minecraft accidents, friend panic, butterfly effect destruction.",
+      "top_example_title": "What The Heck Happened To Ben... 🗿",
+      "top_example_views": 7997,
+      "hook_style": "Urgent screaming panic or immediate crisis ('Ben! What the heck happened to Ben?!')",
+      "payoff_style": "Chaotic punchline or sudden grim realization",
+      "weight_boost": 1.25
+    },
+    {
+      "category": "TACTICAL_RAID_OR_CLEVER_PLAN",
+      "description": "Over-engineered PvP strategies, base triangulation, geometry tricks, undercover betrayal.",
+      "top_example_title": "The Plan Was To Throw Two... 👀",
+      "top_example_views": 4336,
+      "hook_style": "Intriguing tactical setup ('The plan was to throw two different tridents at different angles...')",
+      "payoff_style": "Twist failure, fake replica reveal, or sneaky betrayal",
+      "weight_boost": 1.2
+    },
+    {
+      "category": "INSANE_PVP_OR_CLUTCH",
+      "description": "Mace clutches, totem pops, crystal fights, 1vX combat escapes.",
+      "top_example_title": "Theres Under The Grass What No... ⚡",
+      "top_example_views": 1379,
+      "hook_style": "Instant visual danger, sudden ambush, impossible survival situation",
+      "payoff_style": "Satisfying escape or opponent wipeout",
+      "weight_boost": 1.2
+    }
+  ],
+  "anti_patterns": [
+    {
+      "name": "STREAM_DOWNTIME_OR_MAINTENANCE",
+      "description": "Streamer waiting for server restart, reading tech support messages, discussing logistics.",
+      "examples": [
+        "Asked what's wrong with donut SMP... danger working on it",
+        "Hello everybody, hello and low"
+      ],
+      "penalty": -35
+    },
+    {
+      "name": "READING_CHAT_OR_MATH_PROBLEM",
+      "description": "Slowly reading donations or chat math questions with zero visual gameplay stakes.",
+      "examples": [
+        "Sasha got 54 donuts in total under buy 8 get 1 free..."
+      ],
+      "penalty": -30
+    },
+    {
+      "name": "INSIDE_JOKES_WITHOUT_CONTEXT",
+      "description": "Inside jokes that only live stream viewers understand, disconnected rambling.",
+      "examples": [
+        "Hashtag team shave it... I'm not an evil version because I grew a beard"
+      ],
+      "penalty": -25
+    },
+    {
+      "name": "MID_SENTENCE_CUTS_OR_ABORTED_PAYOFF",
+      "description": "Clips that start after the sentence began or cut off before the punchline lands.",
+      "examples": [
+        "Even show what is hidden underground...",
+        "Well first we have to do..."
+      ],
+      "penalty": -30
+    },
+    {
+      "name": "FILLER_START",
+      "description": "Starting on 'Um', 'Alright y'all', 'Okay guys', 'So basically', trailing laughter.",
+      "penalty": -20
+    }
+  ],
+  "scoring_weights": {
+    "hook_strength": 0.2,
+    "payoff_strength": 0.2,
+    "emotional_intensity": 0.15,
+    "curiosity": 0.15,
+    "standalone_understanding": 0.1,
+    "visual_interest": 0.1,
+    "replay_potential": 0.05,
+    "comment_potential": 0.05
+  },
+  "velocity_learning": {
+    "fast_tier_samples": [],
+    "slow_tier_samples": []
+  },
+  "videos_over_5k": 3,
+  "videos_over_10k": 2,
+  "optimal_upload_hours": {
+    "13:00 UTC": 21,
+    "03:00 UTC": 2
+  }
+}

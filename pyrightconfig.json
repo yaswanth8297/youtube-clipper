@@ -1,8 +1,8 @@
 {
-  "venvPath": "c:\\Users\\yaswa\\OneDrive\\Documents\\ai_clipper",
+  "venvPath": ".",
   "venv": ".venv",
   "extraPaths": [
-    "c:\\Users\\yaswa\\OneDrive\\Documents\\ai_clipper\\.venv\\Lib\\site-packages"
+    ".venv/Lib/site-packages"
   ],
   "reportMissingTypeStubs": false
 }

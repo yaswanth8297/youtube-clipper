@@ -152,6 +152,12 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["ios", "android", "mweb", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
             "js_runtimes": {
                 "node": {}
             },
@@ -169,7 +175,7 @@ class YouTubeIngestion:
         if audio_only:
             # Download audio stream natively in m4a/aac to avoid Windows FFmpeg remux crashes
             ydl_opts.update({
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
+                "format": "ba[abr<=64]/ba/bestaudio",
                 "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
                 "fixup": "never",
             })
@@ -264,7 +270,7 @@ class YouTubeIngestion:
         video_id = metadata.get("id", "audio")
 
         # Check if already downloaded
-        for ext in [".m4a", ".mp3", ".webm", ".opus", ".wav"]:
+        for ext in [".m4a", ".mp4", ".mp3", ".webm", ".opus", ".wav"]:
             candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
             if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
                 return candidate
@@ -283,7 +289,7 @@ class YouTubeIngestion:
                 print("=" * 78 + "\n")
             raise
 
-        for ext in [".m4a", ".mp3", ".webm", ".opus", ".wav"]:
+        for ext in [".m4a", ".mp4", ".mp3", ".webm", ".opus", ".wav"]:
             candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
             if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
                 return candidate
@@ -303,6 +309,8 @@ class YouTubeIngestion:
 
         if not output_filename:
             output_filename = f"{video_id}_{int(start_sec)}_{int(end_sec)}.mp4"
+        elif not output_filename.endswith(".mp4"):
+            output_filename = f"{output_filename}.mp4"
         target_path = os.path.join(self.download_dir, output_filename)
         if os.path.exists(target_path) and os.path.getsize(target_path) > 1024:
             return target_path

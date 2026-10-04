@@ -22,6 +22,7 @@ from video_formatter import (
     WebcamInfo,
 )
 from llm_curator import evaluate_and_refine_candidates, get_gemini_api_key
+from visual_optimizer import analyze_opening_frames
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -333,6 +334,14 @@ def render_short(
         output_filename=raw_slice_filename,
     )
 
+    # Opening Frame & Visual Context Check
+    try:
+        opening_analysis = analyze_opening_frames(raw_slice_path)
+        if opening_analysis.get("is_initial_frame_boring"):
+            print(f"  * Visual Optimizer: Initial frame has low activity/menu. Peak visual action detected at +{opening_analysis['best_timestamp_offset']:.2f}s.")
+    except Exception as e:
+        pass
+
     # Generate subtitles (style will be synced during render retry according to active layout)
     initial_sub_margin = 1000 if layout == "split" else 280
     generate_ass_subtitles(
@@ -468,18 +477,81 @@ def run_pipeline(
         print(f"    ... and {len(audio_peaks) - 10} more across the timeline.")
     print()
 
-    # Step 5: Highlight Candidate Correlation across ENTIRE stream
+    # Step 5: Highlight Candidate Correlation across ENTIRE stream (Unified Multi-Signal)
     print("[5/6] Correlating multi-signal highlight candidates across entire stream...")
-    raw_candidates = find_overlapping_highlights(heatmap_peaks, audio_peaks)
-    if effective_skip_intro > 0:
-        all_candidates = [c for c in raw_candidates if c["clip_start"] >= effective_skip_intro]
-    else:
-        all_candidates = raw_candidates
+    try:
+        from candidate_discovery import (
+            fetch_source_captions,
+            detect_transcript_signals,
+            cluster_and_deduplicate_candidates,
+            SIGNAL_HEATMAP,
+            SIGNAL_AUDIO_SPIKE,
+        )
+
+        raw_signals: List[Dict[str, Any]] = []
+
+        # Signal 1: Heatmap peaks
+        for hp in heatmap_peaks:
+            raw_signals.append({
+                "signal": SIGNAL_HEATMAP,
+                "clip_start": max(0.0, hp["time"] - 14.0),
+                "clip_end": min(total_duration, hp["time"] + 14.0),
+                "strength": hp.get("value", 0.8),
+                "heatmap_value": hp.get("value", 0.8),
+                "reason": f"Audience engagement heatmap peak ({hp.get('value', 0.8):.2f})",
+            })
+
+        # Signal 2: Audio energy spikes
+        for ap in audio_peaks:
+            raw_signals.append({
+                "signal": SIGNAL_AUDIO_SPIKE,
+                "clip_start": max(0.0, ap - 10.0),
+                "clip_end": min(total_duration, ap + 18.0),
+                "strength": 0.85,
+                "audio_peak_time": ap,
+                "reason": f"Audio volume/scream spike at {ap:.1f}s",
+            })
+
+        # Signal 3-6: YouTube captions & dialogue/curiosity triggers
+        try:
+            captions = fetch_source_captions(ingestion, youtube_url)
+            if captions:
+                t_cands = detect_transcript_signals(captions, total_duration, min_start_time=effective_skip_intro)
+                raw_signals.extend(t_cands)
+        except Exception:
+            pass
+
+        if raw_signals:
+            clustered = cluster_and_deduplicate_candidates(
+                raw_candidates=raw_signals,
+                duration=total_duration,
+                min_separation_seconds=22.0,
+                target_max_pool=40,
+            )
+            all_candidates = []
+            for cl in clustered:
+                if effective_skip_intro > 0 and cl["clip_start"] < effective_skip_intro:
+                    continue
+                sigs = cl.get("signals", [])
+                c_type = "DUAL_SIGNAL" if len(sigs) >= 2 else (sigs[0].upper() + "_ONLY" if sigs else "AUDIO_ONLY")
+                cl_copy = dict(cl)
+                cl_copy["type"] = c_type
+                all_candidates.append(cl_copy)
+            print(f"  Unified Multi-Signal Discovery: {len(all_candidates)} candidates clustered from {len(raw_signals)} raw signals.")
+        else:
+            raise RuntimeError("Empty multi-signal pool.")
+    except Exception as e:
+        print(f"  Multi-signal discovery notice ({e}). Using audio + heatmap correlation.")
+        raw_candidates = find_overlapping_highlights(heatmap_peaks, audio_peaks)
+        if effective_skip_intro > 0:
+            all_candidates = [c for c in raw_candidates if c["clip_start"] >= effective_skip_intro]
+        else:
+            all_candidates = raw_candidates
 
     dual_matches = [c for c in all_candidates if c["type"] == "DUAL_SIGNAL"]
     print(
         f"  Total Candidates across stream: {len(all_candidates)} | "
-        f"Dual-Signal (High Confidence): {len(dual_matches)}"
+        f"Multi/Dual-Signal (High Confidence): {len(dual_matches)}"
     )
 
     if not all_candidates:
@@ -573,51 +645,11 @@ def run_pipeline(
                 rendered_shorts.append(short_path)
                 rendered_items.append({"path": short_path, "clip": clip, "validation": val_dict, "clip_index": clip_idx})
     elif render_shorts and not curated_candidates:
-        print("[LLM Curator] No candidate met the minimum viral threshold (>= 7.5).")
-        if all_candidates:
-            print("[LLM Curator] Rendering highest-scoring candidate as fallback...")
-            fallback_clip = dict(all_candidates[0])
-            c_start = float(fallback_clip["clip_start"])
-            c_end = float(fallback_clip.get("clip_end", c_start + 28.0))
-            from llm_curator import refine_clip_boundaries
-            ref_s, ref_e = refine_clip_boundaries(
-                ref_start=c_start,
-                ref_end=c_end,
-                transcript_segments=transcript_segments,
-                audio_spikes=fallback_clip.get("audio_spikes", []),
-                min_duration=25.0,
-                max_duration=45.0,
-                cooldown_buffer=1.5,
-            )
-            fallback_clip["refined_start"] = ref_s
-            fallback_clip["refined_end"] = ref_e
-            fallback_clip["title"] = f"DrDonut Highlight ({int(ref_s)}s)"
-            fallback_clip["tags"] = ["#DrDonut", "#Minecraft", "#Lifesteal", "#Shorts"]
-            fallback_clip["viral_score"] = 7.0
-            fallback_clip["reason"] = "Fallback heuristic render with hook-snapping (post-intro)."
-            short_path = render_curated_short(
-                youtube_url=youtube_url,
-                video_id=video_id,
-                curated_clip=fallback_clip,
-                clip_index=1,
-                output_dir="output",
-                layout=layout,
-                facecam_box=effective_facecam,
-                blur_aspect=blur_aspect,
-                keep_temp=keep_temp,
-                ingestion=ingestion,
-                font_size=font_size,
-            )
-            val_result = fallback_clip.get("validation_result")
-            val_dict = val_result.to_dict() if val_result else {}
-            if val_result and not val_result.is_valid:
-                print(f"[Quality Gate] REJECTED Fallback Short ({os.path.basename(short_path)}): {val_result.failure_reasons}. WILL NOT UPLOAD.")
-                rejected_items.append({"path": short_path, "clip": fallback_clip, "validation": val_dict, "clip_index": 1})
-            else:
-                rendered_shorts.append(short_path)
-                rendered_items.append({"path": short_path, "clip": fallback_clip, "validation": val_dict, "clip_index": 1})
-        else:
-            print("[LLM Curator] No candidates available to render.")
+        print("\n" + "=" * 80)
+        print("  [Quality Gate] Zero candidates met the viral potential threshold (>= 75.0/100).")
+        print("  Upholding Principle 10 & 24: No low-potential clips will be manufactured.")
+        print("  Prioritizing quality over quantity for @dr.donut_clipzzz.")
+        print("=" * 80 + "\n")
 
     # Batch Summary & Visual Validation Report
     total_evaluated = len(rendered_items) + len(rejected_items)

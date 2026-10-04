@@ -1,23 +1,38 @@
 # Environment & Secrets (NEVER COMMIT)
 .env
 .env.*
-client_secret.json
-client_secrets.json
+*.env
 client_secret*.json
-token.json
+token*.json
 token.pickle
 *.pickle
+credentials*.json
 cookies.txt
+scratch_*.json
+candidate_*.json
+sources_*.json
 
 # Media & Temporary Files (Avoid hitting Git file size limits)
 downloads/
 output/
 scratch/
+scratch_analysis/
+test_output/
 *.mp4
 *.m4a
 *.webm
 *.wav
+*.mov
+*.mkv
+*.avi
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
 *.ass
+*.srt
+*.vtt
 *.tar.gz
 *.zip
 

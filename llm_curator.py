@@ -1,23 +1,44 @@
+"""LLM Editorial Curator & Viral Moment Ranker for Dr Donut Shorts.
+
+Evaluates candidates using the learned Channel Knowledge Base from @dr.donut_clipzzz:
+  - 0-100 Viral Potential Score with multi-factor breakdown (Hook, Payoff, Emotion, Curiosity, Standalone, Visual, Replay, Comment, Context Penalty)
+  - Curiosity-driven title generation (3 candidates scored & ranked, never simply copying subtitles)
+  - Dynamic duration sizing (15-25s, 25-40s, 40-60s)
+  - Pre-upload quality gate & anti-cannibalization
+"""
+
 import json
 import os
 import random
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+from channel_profile import load_channel_profile
+from quality_gate import QualityGate
+from title_generator import generate_heuristic_titles, select_best_title
+from viral_detector import (
+    calculate_heuristic_viral_score,
+    evaluate_opening_candidates,
+    find_optimal_hook_start,
+    optimize_clip_duration,
+)
+
 # Load environment variables from .env if present
 load_dotenv()
 
-GAMING_EMOJIS = [
-    "🔥", "😱", "💀", "🤯", "😭", "⚡", "👀", "🥶", "🚨", "😈", "🗿", "😂"
-]
-
-
-def pick_emoji() -> str:
-    """Selects a random high-CTR gaming/reaction emoji."""
-    return random.choice(GAMING_EMOJIS)
+FILLER_WORDS = {
+    "yeah", "um", "uh", "like", "okay", "ok", "alright", "so", "wait", "haha", "hahaha",
+    "hehe", "lol", "ah", "oh", "well", "and", "but", "or", "yep", "nope", "hello", "hi"
+}
 
 
 def get_gemini_api_key(provided_key: Optional[str] = None) -> Optional[str]:
@@ -28,8 +49,7 @@ def get_gemini_api_key(provided_key: Optional[str] = None) -> Optional[str]:
         key = os.environ.get("GEMINI_API_KEY", "").strip() or None
 
     if key and key.startswith("gen-lang-client-"):
-        print(f"[LLM Curator] Warning: '{key}' appears to be a Google Cloud Project ID rather than a Gemini API key.")
-        print("[LLM Curator] In Google AI Studio (https://aistudio.google.com/app/apikey), copy the secret Key value (starts with 'AIzaSy...').")
+        print(f"[LLM Curator] Notice: '{key}' is a Google Cloud Project ID rather than an AI Studio key.")
         return None
     return key
 
@@ -48,7 +68,6 @@ def extract_transcript_in_window(
         s_end = float(seg.get("end", 0.0))
         s_text = seg.get("text", "").strip()
 
-        # Check for segment overlap with [start_time, end_time]
         if s_end >= start_time and s_start <= end_time:
             overlapping_segments.append({
                 "start": s_start,
@@ -56,7 +75,6 @@ def extract_transcript_in_window(
                 "text": s_text,
             })
 
-            # Check words if available
             words = seg.get("words", [])
             for w in words:
                 w_start = float(w.get("start", 0.0))
@@ -85,12 +103,6 @@ def extract_transcript_in_window(
     }
 
 
-FILLER_WORDS = {
-    "yeah", "um", "uh", "like", "okay", "ok", "alright", "so", "wait", "haha", "hahaha",
-    "hehe", "lol", "ah", "oh", "well", "and", "but", "or", "yep", "nope"
-}
-
-
 def snap_to_hook_onset(
     target_start: float,
     transcript_segments: List[Dict[str, Any]],
@@ -103,7 +115,6 @@ def snap_to_hook_onset(
     search_min = max(0.0, target_start - max_backward_drift)
     search_max = target_start + max_forward_drift
 
-    # 1. Flatten all word timestamps in chronological order
     all_words: List[Dict[str, Any]] = []
     for seg in transcript_segments:
         words = seg.get("words", [])
@@ -120,28 +131,10 @@ def snap_to_hook_onset(
                         "start": w_start,
                         "end": w_end,
                     })
-        else:
-            s_start = float(seg.get("start", 0.0))
-            s_end = float(seg.get("end", 0.0))
-            text = seg.get("text", "").strip()
-            tokens = text.split()
-            if tokens and s_end > s_start:
-                token_dur = (s_end - s_start) / len(tokens)
-                for idx, tok in enumerate(tokens):
-                    clean_tok = re.sub(r"[^\w]", "", tok).lower()
-                    if clean_tok:
-                        w_s = s_start + (idx * token_dur)
-                        w_e = w_s + token_dur
-                        all_words.append({
-                            "word": clean_tok,
-                            "raw": tok,
-                            "start": w_s,
-                            "end": w_e,
-                        })
 
     all_words.sort(key=lambda x: x["start"])
 
-    # 2. If Gemini identified an explicit hook sentence, match its opening non-filler words
+    # If an explicit hook sentence is identified, match its first non-filler word
     if hook_sentence and hook_sentence.strip():
         hook_tokens = [
             re.sub(r"[^\w]", "", w).lower()
@@ -153,13 +146,12 @@ def snap_to_hook_onset(
 
         if hook_tokens:
             target_first_token = hook_tokens[0]
-            for i, w in enumerate(all_words):
+            for w in all_words:
                 if search_min <= w["start"] <= search_max:
                     if w["word"] == target_first_token:
-                        hook_start = w["start"]
-                        return round(hook_start, 2)
+                        return round(w["start"], 2)
 
-    # 3. Scan the word list from the start of the candidate window
+    # Scan candidate words from target_start forward
     candidate_words: List[Dict[str, Any]] = []
     for w in all_words:
         if w["start"] > search_max:
@@ -171,20 +163,10 @@ def snap_to_hook_onset(
                 candidate_words.append(w)
 
     for w in candidate_words:
-        if w["word"] in FILLER_WORDS:
-            continue
+        if w["word"] not in FILLER_WORDS:
+            return round(w["start"], 2)
 
-        hook_start = w["start"]
-        w_idx = all_words.index(w) if w in all_words else -1
-        prev_end = all_words[w_idx - 1]["end"] if w_idx > 0 else 0.0
-        silence_before = hook_start - prev_end
-
-        if silence_before > 0.5 or (hook_start - target_start > 0.5) or (w_idx > 0 and all_words[w_idx - 1]["word"] in FILLER_WORDS):
-            return round(hook_start, 2)
-
-        return round(hook_start, 2)
-
-    # 4. Fallback to audio energy spikes
+    # Fallback to audio spike
     if audio_spikes:
         nearby_spikes = [s for s in audio_spikes if search_min <= s <= search_max]
         if nearby_spikes:
@@ -200,11 +182,11 @@ def refine_clip_boundaries(
     transcript_segments: List[Dict[str, Any]],
     audio_spikes: Optional[List[float]] = None,
     hook_sentence: Optional[str] = None,
-    min_duration: float = 25.0,
-    max_duration: float = 45.0,
-    cooldown_buffer: float = 1.5,
+    min_duration: float = 14.0,
+    max_duration: float = 55.0,
+    cooldown_buffer: float = 0.8,
 ) -> Tuple[float, float]:
-    """Applies hook onset snapping, reaction cooldown buffer, and optimal Shorts duration constraints."""
+    """Applies hook onset snapping and optimal dynamic narrative duration."""
     snapped_start = snap_to_hook_onset(
         ref_start,
         transcript_segments,
@@ -213,429 +195,282 @@ def refine_clip_boundaries(
     )
 
     buffered_end = ref_end + cooldown_buffer
-
     for seg in transcript_segments:
         for w in seg.get("words", []):
             w_start = float(w.get("start", 0.0))
             w_end = float(w.get("end", 0.0))
             if w_start <= buffered_end <= w_end + 0.3:
-                buffered_end = max(buffered_end, w_end + 0.1)
+                buffered_end = max(buffered_end, w_end + 0.2)
 
     duration = buffered_end - snapped_start
     if duration < min_duration:
-        needed = min_duration - duration
-        buffered_end += needed
+        buffered_end = snapped_start + min_duration
     elif duration > max_duration:
         buffered_end = snapped_start + max_duration
 
-    return (round(snapped_start, 2), round(buffered_end, 2))
-
-
-def derive_dynamic_fallback_title(
-    transcript_segments: List[Dict[str, Any]],
-    start_sec: float,
-    end_sec: float,
-    max_words: int = 6,
-) -> str:
-    """Derives a dynamic title from the opening hook words in the transcript window with randomized emojis."""
-    excerpt = extract_transcript_in_window(transcript_segments, start_sec, end_sec)
-    emoji = pick_emoji()
-
-    # 1. Try extracting words from word-level timestamps
-    hook_words: List[str] = []
-    for seg in excerpt.get("segments", []):
-        for w in seg.get("words", []):
-            w_start = float(w.get("start", 0.0))
-            if start_sec - 1.0 <= w_start <= end_sec:
-                cleaned = "".join(c for c in w.get("word", "") if c.isalnum())
-                if cleaned and cleaned.lower() not in FILLER_WORDS:
-                    hook_words.append(cleaned)
-                    if len(hook_words) >= max_words:
-                        break
-        if len(hook_words) >= max_words:
-            break
-
-    # 2. Fall back to segment text
-    if not hook_words:
-        for seg in excerpt.get("segments", []):
-            text = seg.get("text", "").strip()
-            if text:
-                raw_words = text.split()
-                for rw in raw_words:
-                    cleaned = "".join(c for c in rw if c.isalnum())
-                    if cleaned and cleaned.lower() not in FILLER_WORDS:
-                        hook_words.append(cleaned)
-                        if len(hook_words) >= max_words:
-                            break
-            if len(hook_words) >= max_words:
-                break
-
-    if hook_words:
-        title_words = [w.capitalize() for w in hook_words[:max_words]]
-        base_title = " ".join(title_words)
-        if len(base_title) > 50:
-            base_title = base_title[:47] + "..."
-        return f"{base_title}... {emoji}" if len(hook_words) >= 4 else f"{base_title} {emoji}"
-
-    # 3. Fallback timestamped title
-    return f"Insane Moment at {int(start_sec)}s {emoji}"
+    return round(snapped_start, 2), round(buffered_end, 2)
 
 
 def evaluate_and_refine_candidates(
     transcript_segments: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
     api_key: Optional[str] = None,
-    min_score: float = 7.5,
+    min_score: float = 75.0,  # 0-100 scale (>= 75 is high-potential)
     model_name: str = "gemini-1.5-flash",
     top_k: int = 5,
 ) -> List[Dict[str, Any]]:
-    """Evaluates candidate highlight moments with Google Gemini and refines narrative boundaries."""
+    """Evaluates candidate highlight moments against DrDonut channel benchmarks and ranks top viral clips."""
+    channel_prof = load_channel_profile()
     default_tags = ["DrDonut", "Minecraft", "Lifesteal", "Shorts"]
     default_hashtags = "#DrDonut #Minecraft #Shorts"
 
     key = get_gemini_api_key(api_key)
-    if not key:
-        print("[LLM Curator] Warning: No GEMINI_API_KEY found in environment or .env file.")
-        print(f"[LLM Curator] Applying hook-snapping and boundary sizing (25s - 45s) via heuristic fallback (Top-{top_k}).")
-        fallback_candidates = []
-        for c in candidates:
-            c_copy = dict(c)
-            s = float(c.get("clip_start", 0.0))
-            e = float(c.get("clip_end", s + 25.0))
-            spikes = c.get("audio_spikes", [])
+    gemini_client = genai.Client(api_key=key) if key else None
 
-            ref_s, ref_e = refine_clip_boundaries(
-                ref_start=s,
-                ref_end=e,
-                transcript_segments=transcript_segments,
-                audio_spikes=spikes,
-                min_duration=25.0,
-                max_duration=45.0,
-                cooldown_buffer=1.5,
-            )
+    # Handle legacy 0-10 scale if passed by older caller
+    normalized_min_score = min_score * 10.0 if min_score <= 10.0 else min_score
 
-            fallback_title = derive_dynamic_fallback_title(transcript_segments, ref_s, ref_e)
-            fallback_desc = (
-                f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
-                f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
-                f"Subscribe for daily DrDonut clips! 🚀"
-            )
+    print(f"\n[LLM Curator] Evaluating {len(candidates)} candidate(s) using "
+          f"{'Gemini (' + model_name + ')' if gemini_client else 'Empirical Knowledge Engine (Heuristic)'} "
+          f"[Target: Top-{top_k}, Min Score: {normalized_min_score:.1f}/100]...")
 
-            c_copy["refined_start"] = ref_s
-            c_copy["refined_end"] = ref_e
-            c_copy["clip_start"] = ref_s
-            c_copy["clip_end"] = ref_e
-            c_copy["viral_score"] = 7.5
-            c_copy["title"] = fallback_title
-            c_copy["description"] = fallback_desc
-            c_copy["tags"] = list(default_tags)
-            c_copy["hashtags"] = default_hashtags
-            c_copy["metadata"] = {
-                "title": fallback_title,
-                "description": fallback_desc,
-                "tags": list(default_tags),
-                "hashtags": default_hashtags,
-            }
-            c_copy["reason"] = "Heuristic candidate with hook snapping (no GEMINI_API_KEY configured)"
-            c_copy["approved_by_llm"] = True
-            fallback_candidates.append(c_copy)
-        return fallback_candidates[:top_k]
-
-    client = genai.Client(api_key=key)
+    evaluated_candidates = []
 
     system_prompt = (
-        "You are an elite short-form content editor specialized in viral Minecraft SMP, Hardcore, and Lifesteal content for creators like DrDonut.\n"
-        "Your mission is to evaluate candidate moments from across the entire stream and rank the highest-intensity 25-45 second clips for YouTube Shorts.\n\n"
-        "SCORING CRITERIA (Scale 1.0 to 10.0):\n"
-        "Score each moment from 1.0 to 10.0 based on:\n"
-        "1. HIGH-ENERGY REACTIONS (8.0 - 10.0): Screaming, panic, wheezing laughter, shocked gasps, frantic voice calls.\n"
-        "2. PVP CLUTCHES & COMBAT (8.0 - 10.0): Totem pops, crystal/mace fights, 1vX escapes, sudden ambush, lethal traps.\n"
-        "3. FUNNY CHAT BANTER & DRAMA (7.5 - 9.5): Betrayals, secret alliance reveals, hilarious punchlines, SMP call arguments.\n\n"
-        "STRICT REJECTION RULES (Score 0.0 - 4.0):\n"
-        "REJECT and score below 5.0 (or 0.0) any segment with:\n"
-        "- Inventory sorting / chest management / menu browsing.\n"
-        "- Silent mining / strip mining without engaging voice chat.\n"
-        "- Repetitive bridge-building, block placing, or AFK waiting.\n"
-        "- Starting soon screens, countdowns, lobby music, or silent gameplay without active creator speech/reaction.\n\n"
-        "HOOK & PUNCHLINE RULES:\n"
-        "1. SPOKEN HOOK ONSET (hook_text & refined_start): Identify moments starting with a clear, engaging spoken hook (a provocative question, high-energy exclamation, or dramatic statement). Do NOT start clips on filler phrases like 'yeah yeah', 'um', or trailing laughter.\n"
-        "2. RESOLUTION CUTOFF (refined_end): Conclude right after the punchline, kill, clutch, or climax lands. Total clip duration must remain tight between 25 and 45 seconds.\n\n"
-        "TITLE RULES (UNIQUE, CLICKY, & DIVERSE EMOJIS):\n"
-        "Generate a unique, clicky DrDonut-style title strictly under 60 characters with exactly 1 relevant emoji.\n"
-        "Select an emoji matching the clip's emotion:\n"
-        "- Clutches / Epic moments: 🔥 or ⚡\n"
-        "- Shock / Panic: 😱 or 🤯\n"
-        "- Fails / Screams: 💀 or 😂\n"
-        "- Mystery / Suspense: 👀 or 🥶\n"
-        "- Sneaky / Traps: 😈 or 🚨\n"
-        "DO NOT use the skull emoji for every clip. Vary and diversify emojis across clips.\n"
-        "The title MUST be derived directly from the winning clip's actual dialogue, event, trap, or punchline.\n"
-        "NEVER use generic titles like 'DrDonut Highlight' or 'Insane Play'.\n\n"
-        "Return strictly valid JSON with keys:\n"
-        "viral_score (float 1.0-10.0), refined_start (float), refined_end (float), hook_text (str), title (str), description (str), tags (list of str), hashtags (str), reason (str)."
+        "You are the executive content editor for the YouTube channel @dr.donut_clipzzz.\n"
+        "Your mission is to find the moments with the HIGHEST probability of going viral as Shorts.\n\n"
+        "LEARNED PATTERNS FROM SUCCESSFUL UPLOADS ON THIS CHANNEL:\n"
+        "1. SMP SCAMS & AUCTION DRAMA (13K-27K views): Staggering sums ($150 Billion), server economy manipulation, master troll reveals.\n"
+        "2. MINECRAFT MECHANICS & DEBATES (27K views): Controversial opinions (Farlands 12M vs 30M blocks, blue wall vs soul of Minecraft), call to debate ('Who agrees?').\n"
+        "3. SUDDEN PANIC & DISASTERS (8K views): Screaming chaos ('What happened to Ben?!'), butterfly effect disasters.\n"
+        "4. TACTICAL RAIDS & BETRAYAL (4K views): Geometry / trident triangulation schemes, fake replica mods, unexpected twists.\n\n"
+        "STRICT REJECTION (Score 0-40):\n"
+        "- Stream downtime, waiting for server restarts, reading tech support messages.\n"
+        "- Reading chat math questions or donation lists slowly.\n"
+        "- Inside jokes without outsider context.\n"
+        "- Cut off mid-sentence or ending before the punchline.\n\n"
+        "SCORING RUBRIC (0-100 Total):\n"
+        "- Hook Strength (0-20): Stops scrolling in 0-2s ('Wait what?', high-stakes number, provocative question).\n"
+        "- Payoff Strength (0-20): Satisfying resolution / punchline / climax.\n"
+        "- Emotional Intensity (0-15): Genuine scream, laughter, shock, tension.\n"
+        "- Curiosity (0-15): Viewer must know what happens next.\n"
+        "- Standalone Understanding (0-10): Understandable without watching the full 4h stream.\n"
+        "- Visual Interest (0-10): Action, motion, chaotic gameplay.\n"
+        "- Replay & Comment Potential (0-10): Urge to rewatch or comment ('Who agrees?').\n"
+        "- Context Penalty (Subtract 0-30): Deduct heavily if requires deep stream lore.\n\n"
+        "TITLE RULES:\n"
+        "- NEVER simply copy the first subtitle words.\n"
+        "- Create a curiosity-driven title (35-65 chars) with 1 relevant emoji (🔥, 💀, 😱, 🤯, 😂, 👀, 😈, ⚡, 🗿, 🚨).\n"
+        "- Explain the idea without spoiling the payoff (e.g. 'He Really Thought This Would Work 💀', 'The Plan Was Perfect... Until This Happened').\n"
+        "- Provide 3 candidate titles in your response.\n\n"
+        "Return valid JSON matching:\n"
+        "{\n"
+        "  'viral_score': float (0-100),\n"
+        "  'refined_start': float,\n"
+        "  'refined_end': float,\n"
+        "  'duration_category': 'punchy' | 'normal' | 'deep_story',\n"
+        "  'hook_text': str,\n"
+        "  'title_candidates': [str, str, str],\n"
+        "  'best_title': str,\n"
+        "  'description': str,\n"
+        "  'tags': [str],\n"
+        "  'hashtags': str,\n"
+        "  'reason': str\n"
+        "}"
     )
-
-    refined_candidates = []
-
-    print(f"\n[LLM Curator] Evaluating {len(candidates)} global stream candidate(s) using {model_name} (Target: Top-{top_k}, Creator: DrDonut)...")
 
     for idx, cand in enumerate(candidates, start=1):
         cand_start = float(cand.get("clip_start", 0.0))
-        cand_end = float(cand.get("clip_end", cand_start + 25.0))
+        cand_end = max(float(cand.get("clip_end", cand_start + 25.0)), cand_start + 28.0)
         audio_spikes = cand.get("audio_spikes", [])
 
-        # 15-second contextual buffer before and after the candidate window
-        buf_start = max(0.0, cand_start - 15.0)
-        buf_end = cand_end + 15.0
-
-        # Extract transcript excerpt and format line-by-line with timestamps
+        # Extract surrounding context
+        buf_start = max(0.0, cand_start - 12.0)
+        buf_end = cand_end + 12.0
         excerpt_data = extract_transcript_in_window(transcript_segments, buf_start, buf_end)
-        lines = []
+
+        transcript_lines = []
         for seg in excerpt_data.get("segments", []):
             s_t = seg.get("start", 0.0)
             e_t = seg.get("end", 0.0)
             txt = seg.get("text", "").strip()
             if txt:
-                lines.append(f"[{s_t:.1f}s -> {e_t:.1f}s]: \"{txt}\"")
-        formatted_transcript = "\n".join(lines) if lines else excerpt_data.get("text", "").strip()
+                transcript_lines.append(f"[{s_t:.1f}s -> {e_t:.1f}s]: \"{txt}\"")
+        formatted_transcript = "\n".join(transcript_lines) or excerpt_data.get("text", "").strip()
 
-        if not formatted_transcript.strip():
-            formatted_transcript = f"[No verbal speech detected between {buf_start:.1f}s and {buf_end:.1f}s. Audio energy/volume spike occurred around {cand_start:.1f}s.]"
+        eval_result: Optional[Dict[str, Any]] = None
 
-        user_prompt = (
-            f"Candidate Highlight #{idx}:\n"
-            f"Timestamp Range: {cand_start:.1f}s to {cand_end:.1f}s (Peak Audio Moment)\n"
-            f"Exact Transcript Lines in Candidate Window (with 15s surrounding buffer):\n"
-            f"{formatted_transcript}\n\n"
-            f"Identify a clear, engaging spoken hook (avoiding filler phrases like 'yeah yeah' or 'um') and punchline. Score 1.0 to 10.0 and return JSON matching the schema."
-        )
-
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    response_mime_type="application/json",
-                    temperature=0.4,
-                ),
+        if gemini_client:
+            user_prompt = (
+                f"Candidate Highlight #{idx}:\n"
+                f"Timeline Window: {cand_start:.1f}s to {cand_end:.1f}s\n"
+                f"Audio Volume Spikes in Window: {len(audio_spikes)}\n"
+                f"Transcript Excerpt:\n{formatted_transcript}\n\n"
+                "Evaluate viral potential (0-100), refine boundaries (hook onset to punchline cutoff), "
+                "and generate 3 curiosity-driven title candidates. Return strictly JSON."
             )
-
-            raw_json = (response.text or "").strip()
-            if not raw_json:
-                raise ValueError("Gemini returned empty response text")
-            data = json.loads(raw_json)
-
-            viral_score = float(data.get("viral_score", 0.0))
-            raw_ref_start = float(data.get("refined_start", cand_start))
-            raw_ref_end = float(data.get("refined_end", cand_end))
-            hook_text = str(data.get("hook_text", "")).strip()
-
-            title = str(data.get("title", "")).strip()
-            if not title or "insane play" in title.lower() or title.lower() == "drdonut highlight":
-                title = derive_dynamic_fallback_title(transcript_segments, raw_ref_start, raw_ref_end)
-            elif len(title) > 60:
-                title = title[:57] + "..."
-
-            description = str(data.get("description", "")).strip()
-            if not description:
-                description = (
-                    f"DrDonut with an incredible play during the stream! Watch the chaos unfold.\n\n"
-                    f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
-                    f"Subscribe for daily DrDonut clips! 🚀"
+            try:
+                response = gemini_client.models.generate_content(
+                    model=model_name,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        response_mime_type="application/json",
+                        temperature=0.4,
+                    ),
                 )
+                raw_json = (response.text or "").strip()
+                eval_result = json.loads(raw_json)
+            except Exception as e:
+                print(f"  * Candidate #{idx:02d}: Gemini evaluation error ({e}). Using empirical heuristic fallback.")
+                eval_result = None
 
-            raw_tags = data.get("tags") or default_tags
-            if isinstance(raw_tags, list):
-                tags = [str(t).strip().lstrip("#") for t in raw_tags if str(t).strip()]
-            else:
-                tags = [t.strip().lstrip("#") for t in str(raw_tags).split() if t.strip()]
-            if "Shorts" not in tags:
-                tags.append("Shorts")
-            if "DrDonut" not in tags:
-                tags.insert(0, "DrDonut")
-
-            hashtags = str(data.get("hashtags", default_hashtags)).strip()
-            if not hashtags.startswith("#"):
-                hashtags = default_hashtags
-            if "#Shorts" not in hashtags:
-                hashtags += " #Shorts"
-
-            metadata = {
-                "title": title,
-                "description": description,
-                "tags": tags,
-                "hashtags": hashtags,
-            }
-
-            reason = str(data.get("reason", "No reason provided.")).strip()
-
-            ref_start, ref_end = refine_clip_boundaries(
-                ref_start=raw_ref_start,
-                ref_end=raw_ref_end,
+        if not eval_result:
+            # Empirical Heuristic Engine
+            # 1. Evaluate 3 opening hook candidates (Candidate A, B, C)
+            opening_eval = evaluate_opening_candidates(
+                candidate_window=(cand_start, cand_end),
                 transcript_segments=transcript_segments,
                 audio_spikes=audio_spikes,
-                hook_sentence=hook_text,
-                min_duration=25.0,
-                max_duration=45.0,
-                cooldown_buffer=1.5,
             )
+            selected_start = opening_eval["selected_start"]
 
-            evaluated_cand = dict(cand)
-            evaluated_cand.update({
-                "viral_score": viral_score,
-                "refined_start": ref_start,
-                "refined_end": ref_end,
-                "clip_start": ref_start,
-                "clip_end": ref_end,
-                "hook_text": hook_text,
-                "title": title,
-                "description": description,
-                "tags": tags,
-                "hashtags": hashtags,
-                "metadata": metadata,
-                "reason": reason,
-                "approved_by_llm": (viral_score >= min_score),
-            })
-
-            print(f"  * Candidate #{idx:02d} -> Score: {viral_score:.1f}/10 | [{ref_start:.1f}s -> {ref_end:.1f}s] ({ref_end - ref_start:.1f}s) | '{title}'")
-            refined_candidates.append(evaluated_cand)
-
-        except Exception as e:
-            err_msg = str(e)
-            if "API_KEY_INVALID" in err_msg or "API key not valid" in err_msg:
-                print(f"  * Candidate #{idx:02d}: Gemini API rejected key (API_KEY_INVALID). Check that GEMINI_API_KEY in .env starts with 'AIzaSy...'.")
-            else:
-                print(f"  * Candidate #{idx:02d} evaluation encountered error: {e}")
-
-            cand_copy = dict(cand)
+            # 2. Refine clip boundaries to hook onset and natural punchline cutoff
             ref_s, ref_e = refine_clip_boundaries(
-                ref_start=cand_start,
+                ref_start=selected_start,
                 ref_end=cand_end,
                 transcript_segments=transcript_segments,
                 audio_spikes=audio_spikes,
-                min_duration=25.0,
-                max_duration=45.0,
-                cooldown_buffer=1.5,
-            )
-            fallback_title = derive_dynamic_fallback_title(transcript_segments, ref_s, ref_e)
-            fallback_desc = (
-                f"DrDonut with an incredible stream highlight! Watch what happens next.\n\n"
-                f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
-                f"Subscribe for daily DrDonut clips! 🚀"
+                min_duration=14.0,
+                max_duration=55.0,
             )
 
-            cand_copy["refined_start"] = ref_s
-            cand_copy["refined_end"] = ref_e
-            cand_copy["clip_start"] = ref_s
-            cand_copy["clip_end"] = ref_e
-            cand_copy["viral_score"] = 7.5
-            cand_copy["title"] = fallback_title
-            cand_copy["description"] = fallback_desc
-            cand_copy["tags"] = list(default_tags)
-            cand_copy["hashtags"] = default_hashtags
-            cand_copy["metadata"] = {
-                "title": fallback_title,
-                "description": fallback_desc,
+            # 3. Extract refined transcript inside the actual Short boundaries
+            refined_excerpt = extract_transcript_in_window(transcript_segments, ref_s, ref_e)
+            refined_text = refined_excerpt.get("text", "") or formatted_transcript
+
+            # 4. Calculate viral score on the actual Short clip (opening hook + narrative payoff)
+            heur = calculate_heuristic_viral_score(
+                transcript_text=refined_text,
+                duration=ref_e - ref_s,
+                audio_spike_count=len(audio_spikes),
+                has_heatmap=cand.get("type") in ("DUAL_SIGNAL", "HEATMAP_ONLY"),
+                heatmap_val=cand.get("heatmap_value", 0.0),
+                channel_profile=channel_prof,
+            )
+            v_score = heur["viral_score"]
+
+            # 5. Generate event summary & event-aware titles from refined scene
+            from title_generator import generate_event_aware_titles
+            best_t, t_cands, ev_data = generate_event_aware_titles(
+                transcript_text=refined_text,
+                visual_context=cand.get("reason", ""),
+            )
+
+            eval_result = {
+                "viral_score": v_score,
+                "refined_start": ref_s,
+                "refined_end": ref_e,
+                "hook_text": "",
+                "opening_candidates": opening_eval["candidates"],
+                "selected_opening": opening_eval["selected_opening"],
+                "event_summary": ev_data.get("event_summary", ""),
+                "title_candidates": [c["title"] for c in t_cands],
+                "title_candidates_scored": t_cands,
+                "title_accuracy_score": t_cands[0].get("accuracy", 8.5) if t_cands else 8.5,
+                "scroll_stop_worthy": heur["scroll_stop_worthy"],
+                "specific_interest_reason": heur["specific_interest_reason"],
+                "best_title": best_t,
+                "description": (
+                    f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
+                    f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
+                    f"Subscribe for daily DrDonut clips! 🚀"
+                ),
                 "tags": list(default_tags),
                 "hashtags": default_hashtags,
+                "reason": f"Empirical channel scoring: {heur['breakdown']} | Event: {ev_data.get('event_summary')}",
             }
-            cand_copy["reason"] = "Heuristic fallback (Gemini evaluation unavailable)"
-            cand_copy["approved_by_llm"] = True
-            refined_candidates.append(cand_copy)
 
-    # Sort candidates descending by viral_score
-    refined_candidates.sort(key=lambda c: c.get("viral_score", 0.0), reverse=True)
+        v_score = float(eval_result.get("viral_score", 0.0))
+        if v_score <= 10.0:
+            v_score = v_score * 10.0
 
-    # Take strictly the top_k (top 5) highest-ranking moments
-    passed = [c for c in refined_candidates if c.get("viral_score", 0.0) >= min_score]
-    if len(passed) >= top_k:
-        top_winners = passed[:top_k]
-    elif passed:
-        top_winners = list(passed)
-        remaining = [c for c in refined_candidates if c not in top_winners and c.get("viral_score", 0.0) > 0.0]
-        top_winners.extend(remaining[: top_k - len(top_winners)])
-    else:
-        top_winners = refined_candidates[:top_k]
+        raw_ref_s = float(eval_result.get("refined_start", cand_start))
+        raw_ref_e = float(eval_result.get("refined_end", cand_end))
+        hook_text = str(eval_result.get("hook_text", "")).strip()
 
-    print(f"\n[LLM Curator] === GLOBAL TOP-{len(top_winners)} HIGHEST-RANKING MOMENTS ===")
-    for rank, w in enumerate(top_winners, start=1):
-        s_val = w.get('viral_score', 0.0)
-        s_time = w.get('refined_start', 0.0)
-        e_time = w.get('refined_end', 0.0)
-        dur = e_time - s_time
-        title_str = w.get('title', '')
-        print(f"  #{rank} | Score: {s_val:4.1f}/10 | [{s_time:6.1f}s -> {e_time:6.1f}s] ({dur:4.1f}s) | '{title_str}'")
-    print(f"[LLM Curator] Selection complete: strictly top {len(top_winners)} moments forwarded for rendering.\n")
+        final_start, final_end = refine_clip_boundaries(
+            ref_start=raw_ref_s,
+            ref_end=raw_ref_e,
+            transcript_segments=transcript_segments,
+            audio_spikes=audio_spikes,
+            hook_sentence=hook_text,
+            min_duration=14.0,
+            max_duration=55.0,
+        )
 
-    return top_winners
+        title = str(eval_result.get("best_title") or eval_result.get("title", "")).strip()
+        title = re.sub(r"#\w+", "", title).strip()
 
+        cand_data = dict(cand)
+        cand_data.update({
+            "viral_score": round(v_score, 1),
+            "standalone_score": heur.get("breakdown", {}).get("standalone_understanding", 8.0),
+            "breakdown": heur.get("breakdown", {}),
+            "refined_start": final_start,
+            "refined_end": final_end,
+            "clip_start": final_start,
+            "clip_end": final_end,
+            "duration": round(final_end - final_start, 1),
+            "title": title,
+            "title_candidates": eval_result.get("title_candidates", [title]),
+            "title_candidates_scored": eval_result.get("title_candidates_scored", []),
+            "title_accuracy_score": eval_result.get("title_accuracy_score", 8.5),
+            "event_summary": eval_result.get("event_summary", ""),
+            "opening_candidates": eval_result.get("opening_candidates", {}),
+            "selected_opening": eval_result.get("selected_opening", {}),
+            "scroll_stop_worthy": eval_result.get("scroll_stop_worthy", True),
+            "specific_interest_reason": eval_result.get("specific_interest_reason", ""),
+            "description": eval_result.get("description", ""),
+            "tags": eval_result.get("tags") or default_tags,
+            "hashtags": eval_result.get("hashtags") or default_hashtags,
+            "metadata": {
+                "title": title,
+                "description": eval_result.get("description", ""),
+                "tags": eval_result.get("tags") or default_tags,
+                "hashtags": eval_result.get("hashtags") or default_hashtags,
+            },
+            "reason": eval_result.get("reason", "Curated by DrDonut Channel Viral Engine"),
+        })
 
-def generate_short_metadata(
-    transcript_text: str,
-    stream_url: str = "https://youtube.com/@DrDonut",
-    creator_name: str = "DrDonut",
-    api_key: Optional[str] = None,
-    model_name: str = "gemini-1.5-flash",
-) -> Dict[str, Any]:
-    """Generates structured high-CTR YouTube metadata for a given transcript excerpt using Gemini."""
-    key = get_gemini_api_key(api_key)
-    sample_emoji = pick_emoji()
-    fallback = {
-        "title": f"{creator_name} Insane Clutch! {sample_emoji}",
-        "description": (
-            f"{creator_name} pulls off an unbelievable play on stream! Watch until the end to see how it ends.\n\n"
-            f"Credit: {creator_name}\nOriginal Stream: {stream_url}\n\n"
-            f"Subscribe for daily {creator_name} clips! 🚀"
-        ),
-        "tags": [creator_name, "Minecraft", "LifestealSMP", "MinecraftPVP", "Shorts"],
-        "hashtags": f"#{creator_name} #Minecraft #Shorts",
-    }
+        print(f"  * Candidate #{idx:02d} -> Score: {v_score:4.1f}/100 | "
+              f"[{final_start:6.1f}s -> {final_end:6.1f}s] ({final_end - final_start:4.1f}s) | '{title}'")
+        evaluated_candidates.append(cand_data)
 
-    if not key:
-        return fallback
-
-    client = genai.Client(api_key=key)
-    prompt = (
-        f"Creator: {creator_name}\n"
-        f"Original Stream: {stream_url}\n"
-        f"Transcript excerpt:\n{transcript_text}\n\n"
-        "Generate structured YouTube Shorts metadata:\n"
-        "1. title: High-CTR DrDonut-style title strictly under 60 characters with 1 relevant emoji (🔥, 😱, 🤯, 💀, 😂, 👀, 😈, ⚡). Vary the emoji to match the mood; do not default to 💀.\n"
-        "2. description: Engaging 2-sentence description summarizing the moment + credit link to DrDonut's original stream + call to action ('Subscribe for daily DrDonut clips!').\n"
-        "3. tags: Array of 5-8 relevant tags without hash symbols (e.g. ['DrDonut', 'Minecraft', 'LifestealSMP', 'MinecraftPVP', 'Shorts']).\n"
-        "4. hashtags: Top 3 hashtags to append to the description (e.g. '#DrDonut #Minecraft #Shorts').\n"
-        "Return valid JSON with keys: title, description, tags, hashtags."
+    # Apply Quality Gate & Anti-Cannibalization Filter
+    qgate = QualityGate(
+        min_viral_score=normalized_min_score,
+        min_time_gap_seconds=60.0,
+        min_duration=14.0,
+        max_duration=58.0,
+    )
+    approved_winners, rejected = qgate.filter_and_rank_candidates(
+        evaluated_candidates,
+        max_shorts=top_k,
     )
 
-    try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.4,
-            ),
-        )
-        raw_text = (response.text or "").strip()
-        if not raw_text:
-            return fallback
-        data = json.loads(raw_text)
-        title = str(data.get("title", fallback["title"])).strip()
-        if len(title) > 60:
-            title = title[:57] + "..."
-        desc = str(data.get("description", fallback["description"])).strip()
-        raw_tags = data.get("tags") or fallback["tags"]
-        tags = [str(t).strip().lstrip("#") for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else fallback["tags"]
-        if "Shorts" not in tags:
-            tags.append("Shorts")
-        hashtags = str(data.get("hashtags", fallback["hashtags"])).strip()
-        return {
-            "title": title,
-            "description": desc,
-            "tags": tags,
-            "hashtags": hashtags,
-        }
-    except Exception as e:
-        print(f"[LLM Curator] Metadata generation fallback ({e})")
-        return fallback
+    if rejected:
+        print(f"\n[Quality Gate] Filtered out {len(rejected)} candidate(s) (score below threshold or cannibalization):")
+        for r in rejected:
+            print(f"  - [{r.get('clip_start'):.1f}s]: Score {r.get('viral_score')} | Reasons: {r.get('quality_gate_reasons')}")
+
+    print(f"\n[LLM Curator] === APPROVED HIGH-POTENTIAL MOMENTS ({len(approved_winners)}) ===")
+    for rank, w in enumerate(approved_winners, start=1):
+        s_val = w.get("viral_score", 0.0)
+        s_t = w.get("refined_start", 0.0)
+        e_t = w.get("refined_end", 0.0)
+        dur = e_t - s_t
+        print(f"  #{rank} | Score: {s_val:4.1f}/100 | [{s_t:6.1f}s -> {e_t:6.1f}s] ({dur:4.1f}s) | '{w.get('title')}'")
+    print("=" * 80 + "\n")
+
+    return approved_winners

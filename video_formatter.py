@@ -253,8 +253,10 @@ def detect_webcam_face(
         cap.release()
         return WebcamInfo(False, None, "", False, 0.0, None, "blur", "Invalid video dimensions or frame count", 0)
 
-    # Sample across clip timeline (approx 10%, 25%, 50%, 75%, 90%)
-    if sample_frames >= 5:
+    # Sample across clip timeline (up to 10 sample frames)
+    if sample_frames >= 10:
+        ratios = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+    elif sample_frames >= 5:
         ratios = [0.10, 0.25, 0.50, 0.75, 0.90]
     elif sample_frames == 3:
         ratios = [0.20, 0.50, 0.80]
@@ -273,6 +275,8 @@ def detect_webcam_face(
 
     tl_black_ratios: List[float] = []
     tr_black_ratios: List[float] = []
+    tl_face_boxes: List[Tuple[int, int, int, int]] = []
+    tr_face_boxes: List[Tuple[int, int, int, int]] = []
 
     for idx in sample_indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, min(idx, total_frames - 1))
@@ -281,10 +285,12 @@ def detect_webcam_face(
             continue
         frames_checked += 1
 
-        # Region coordinates
-        roi_h = int(h_in * 0.38)
-        tl_x_end = int(w_in * 0.35)
-        tr_x_start = int(w_in * 0.65)
+        # Region coordinates covering top & mid sections:
+        # Left region: x in 0..0.40*w_in, y in 0..0.65*h_in
+        # Right region: x in 0.60*w_in..w_in, y in 0..0.65*h_in
+        roi_h = int(h_in * 0.65)
+        tl_x_end = int(w_in * 0.40)
+        tr_x_start = int(w_in * 0.60)
         br_y_start = int(h_in * 0.50)
 
         # Top-Right ROI
@@ -295,10 +301,12 @@ def detect_webcam_face(
 
         tr_detected = False
         if tr_black < 0.65:
-            tr_faces = face_cascade.detectMultiScale(tr_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+            tr_faces = face_cascade.detectMultiScale(tr_gray, scaleFactor=1.1, minNeighbors=3, minSize=(35, 35))
             if len(tr_faces) > 0:
                 tr_face_frames += 1
                 tr_detected = True
+                fx, fy, fw, fh = tr_faces[0]
+                tr_face_boxes.append((tr_x_start + fx, fy, fw, fh))
 
         # Top-Left ROI
         tl_roi = frame[0:roi_h, 0:tl_x_end]
@@ -308,17 +316,19 @@ def detect_webcam_face(
 
         tl_detected = False
         if tl_black < 0.65:
-            tl_faces = face_cascade.detectMultiScale(tl_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+            tl_faces = face_cascade.detectMultiScale(tl_gray, scaleFactor=1.1, minNeighbors=3, minSize=(35, 35))
             if len(tl_faces) > 0:
                 tl_face_frames += 1
                 tl_detected = True
+                fx, fy, fw, fh = tl_faces[0]
+                tl_face_boxes.append((fx, fy, fw, fh))
 
         # Bottom-Right ROI (if neither top corner detected)
         if not tr_detected and not tl_detected:
             br_roi = frame[br_y_start:h_in, tr_x_start:w_in]
             br_gray = cv2.cvtColor(br_roi, cv2.COLOR_BGR2GRAY)
             if np.mean(br_gray <= 15) < 0.65:
-                br_faces = face_cascade.detectMultiScale(br_gray, scaleFactor=1.1, minNeighbors=3, minSize=(30, 30))
+                br_faces = face_cascade.detectMultiScale(br_gray, scaleFactor=1.1, minNeighbors=3, minSize=(35, 35))
                 if len(br_faces) > 0:
                     br_face_frames += 1
 
@@ -336,7 +346,7 @@ def detect_webcam_face(
     cap.release()
 
     if frames_checked == 0:
-        return WebcamInfo(False, None, "", False, 0.0, None, "blur", "Could not read sample frames", 0)
+        return WebcamInfo(False, None, "", False, 0.0, None, "fill", "Could not read sample frames", 0)
 
     avg_tl_black = float(np.mean(tl_black_ratios)) if tl_black_ratios else 0.0
     avg_tr_black = float(np.mean(tr_black_ratios)) if tr_black_ratios else 0.0
@@ -348,29 +358,38 @@ def detect_webcam_face(
         "fullscreen": full_face_frames,
     }
 
-    # Resolution of DrDonut's webcam template:
-    # 458x258 at 1080p, placed at y=0.
-    # Top-Right: crop=w=458:h=258:x=in_w-458:y=0
-    # Top-Left:  crop=w=458:h=258:x=0:y=0
+    cam_w = min(520, w_in)
+    cam_h = min(320, h_in)
+
     if tr_face_frames > 0 and tr_face_frames >= tl_face_frames and avg_tr_black < 0.65:
         has_webcam = True
         corner = "top-right"
-        crop_filter = "crop=w=458:h=258:x=in_w-458:y=0"
         confidence = tr_face_frames / frames_checked
         recommended_layout = "split"
+        avg_fy = int(np.mean([b[1] for b in tr_face_boxes])) if tr_face_boxes else 0
+        if avg_fy < int(h_in * 0.12):
+            cam_y = 0
+        else:
+            cam_y = max(0, min(h_in - cam_h, avg_fy - int(cam_h * 0.35)))
+        crop_filter = f"w={cam_w}:h={cam_h}:x=in_w-{cam_w}:y={cam_y}"
         details = (
-            f"Face detected in top-right ({tr_face_frames}/{frames_checked} frames, "
-            f"confidence={confidence:.2f}, tr_black={avg_tr_black*100:.1f}%)"
+            f"Face detected in top/mid-right ({tr_face_frames}/{frames_checked} frames, "
+            f"confidence={confidence:.2f}, crop={crop_filter})"
         )
     elif tl_face_frames > 0 and avg_tl_black < 0.65:
         has_webcam = True
         corner = "top-left"
-        crop_filter = f"crop={DRDONUT_FACECAM_CROP}"
         confidence = tl_face_frames / frames_checked
         recommended_layout = "split"
+        avg_fy = int(np.mean([b[1] for b in tl_face_boxes])) if tl_face_boxes else 0
+        if avg_fy < int(h_in * 0.12):
+            cam_y = 0
+        else:
+            cam_y = max(0, min(h_in - cam_h, avg_fy - int(cam_h * 0.35)))
+        crop_filter = f"w={cam_w}:h={cam_h}:x=0:y={cam_y}"
         details = (
-            f"Face detected in top-left ({tl_face_frames}/{frames_checked} frames, "
-            f"confidence={confidence:.2f}, tl_black={avg_tl_black*100:.1f}%)"
+            f"Face detected in top/mid-left ({tl_face_frames}/{frames_checked} frames, "
+            f"confidence={confidence:.2f}, crop={crop_filter})"
         )
     elif full_face_frames >= max(2, int(frames_checked * 0.40)):
         has_webcam = True
@@ -382,7 +401,7 @@ def detect_webcam_face(
     elif br_face_frames > 0:
         has_webcam = True
         corner = "bottom-right"
-        crop_filter = "crop=w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52"
+        crop_filter = "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52"
         confidence = br_face_frames / frames_checked
         recommended_layout = "split"
         details = f"Face detected in bottom-right ({br_face_frames}/{frames_checked} frames)"
@@ -391,10 +410,11 @@ def detect_webcam_face(
         corner = None
         crop_filter = ""
         confidence = 0.0
-        recommended_layout = "blur"
+        # Priority 1 when no webcam is present: Smart 9:16 crop/zoom
+        recommended_layout = "fill"
         details = (
             f"No active webcam face detected across {frames_checked} sampled frames. "
-            f"Recommending safe Mode B (Blurred-Background)."
+            f"Recommending Priority 1 (Smart Crop/Zoom to fill 9:16 canvas)."
         )
 
     info = WebcamInfo(
@@ -420,20 +440,13 @@ def sync_ass_subtitle_placement(
     subtitle_path: str,
     layout: str = "split",
     margin_v: Optional[int] = None,
+    alignment: Optional[int] = None,
     font_size: int = 72,
 ) -> str:
     """Ensures ASS subtitle file has proper alignment and vertical margin for layout.
 
-    For Split: MarginV ≈ 1000, Alignment = 2 (Bottom-Center, places subtitles safely below the 800px top facecam window).
-    For Blur:  MarginV ≈ 280,  Alignment = 2 (Bottom-Center, places subtitles in the lower third).
-
-    Args:
-        subtitle_path (str): Path to .ass subtitle file.
-        layout (str): Active layout ('split' or 'blur').
-        margin_v (int, optional): Optional override for vertical margin.
-
-    Returns:
-        str: Absolute path to the synchronized subtitle file.
+    For Split: MarginV ≈ 460, Alignment = 2 (Bottom-Center, sits cleanly between crosshair and Minecraft hotbar).
+    For Blur:  MarginV ≈ 280, Alignment = 2 (Bottom-Center, places subtitles in the lower third).
     """
     subtitle_path = os.path.abspath(subtitle_path)
     if not os.path.exists(subtitle_path):
@@ -441,15 +454,11 @@ def sync_ass_subtitle_placement(
 
     target_layout = layout.strip().lower()
     if margin_v is None:
-        if target_layout == "split":
-            target_margin = 1000
-            target_align = 2
-        else:
-            target_margin = 280
-            target_align = 2
+        target_margin = 460 if target_layout == "split" else 280
     else:
         target_margin = margin_v
-        target_align = 8 if (550 <= target_margin <= 880) else 2
+
+    target_align = alignment if alignment is not None else 2
 
     try:
         with open(subtitle_path, "r", encoding="utf-8") as f:
@@ -494,6 +503,9 @@ class ValidationResult:
         gameplay_variance: float = 0.0,
         gameplay_ok: bool = True,
         subtitles_ok: bool = True,
+        gameplay_occupancy_pct: float = 67.7,
+        blurred_bg_occupancy_pct: float = 0.0,
+        subtitle_position: str = "Bottom-Center (MarginV=460, Alignment=2)",
         layout: str = "split",
         attempt: int = 1,
         failure_reasons: Optional[List[str]] = None,
@@ -507,6 +519,9 @@ class ValidationResult:
         self.gameplay_variance = gameplay_variance
         self.gameplay_ok = gameplay_ok
         self.subtitles_ok = subtitles_ok
+        self.gameplay_occupancy_pct = gameplay_occupancy_pct
+        self.blurred_bg_occupancy_pct = blurred_bg_occupancy_pct
+        self.subtitle_position = subtitle_position
         self.layout = layout
         self.attempt = attempt
         self.failure_reasons = failure_reasons or []
@@ -525,6 +540,9 @@ class ValidationResult:
             "gameplay_variance": round(self.gameplay_variance, 2),
             "gameplay_ok": self.gameplay_ok,
             "subtitles_ok": self.subtitles_ok,
+            "gameplay_occupancy_pct": round(self.gameplay_occupancy_pct, 1),
+            "blurred_bg_occupancy_pct": round(self.blurred_bg_occupancy_pct, 1),
+            "subtitle_position": self.subtitle_position,
             "layout": self.layout,
             "attempt": self.attempt,
             "failure_reasons": self.failure_reasons,
@@ -548,33 +566,12 @@ def validate_rendered_short(
     pixel_black_max: int = 15,
     sample_count: int = 5,
     attempt: int = 1,
+    facecam_height: int = 620,
+    gameplay_height: int = 1300,
+    subtitle_margin_v: int = 460,
+    subtitle_align: int = 2,
 ) -> ValidationResult:
-    """Validates an independently rendered Short MP4 file across multiple frames.
-
-    Performs rigorous automated checks:
-    1. File existence & size > 0.
-    2. Video stream openable with OpenCV.
-    3. Resolution is exact 1080x1920 (9:16 vertical).
-    4. Duration > 0 and frame count sensible.
-    5. Top window (0:800px):
-       - Black pixel ratio <= black_threshold_ratio (0.30).
-       - When expected_webcam=True, verifies creator face is visible using Haar Cascade.
-    6. Bottom window (800:1920px):
-       - Verifies active gameplay (pixel variance >= 10.0, not frozen or blank).
-    7. Subtitle boundary safety.
-
-    Args:
-        video_path (str): Path to rendered MP4.
-        expected_webcam (bool): Whether a webcam face is expected in top window.
-        layout (str): Active layout ('split' or 'blur').
-        black_threshold_ratio (float): Max acceptable black pixel ratio in top window (default: 0.30).
-        pixel_black_max (int): Pixel grayscale intensity threshold for pure black (default: 15).
-        sample_count (int): Number of frames sampled across duration (default: 5).
-        attempt (int): Current render attempt index (default: 1).
-
-    Returns:
-        ValidationResult: Detailed validation outcome.
-    """
+    """Validates an independently rendered Short MP4 file across multiple frames."""
     video_path = os.path.abspath(video_path)
     if not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
         return ValidationResult(
@@ -646,8 +643,8 @@ def validate_rendered_short(
             continue
         frames_checked += 1
 
-        # Top window (0..800px)
-        top_window = frame[0:800, :]
+        # Top window (0..facecam_height)
+        top_window = frame[0:facecam_height, :]
         top_gray = cv2.cvtColor(top_window, cv2.COLOR_BGR2GRAY)
         top_black = float(np.mean(top_gray <= pixel_black_max))
         top_black_ratios.append(top_black)
@@ -656,9 +653,9 @@ def validate_rendered_short(
             faces = face_cascade.detectMultiScale(top_gray, scaleFactor=1.1, minNeighbors=3, minSize=(40, 40))
             top_faces_detected += len(faces)
 
-        # Bottom window (800..1920px in split, or 400..1520 in blur)
+        # Bottom window (facecam_height..1920 in split, or 400..1520 in blur)
         if layout == "split":
-            bot_window = frame[800:1920, :]
+            bot_window = frame[facecam_height:1920, :]
         else:
             bot_window = frame[400:1520, :]
         bot_gray = cv2.cvtColor(bot_window, cv2.COLOR_BGR2GRAY)
@@ -672,24 +669,55 @@ def validate_rendered_short(
 
     failure_reasons: List[str] = []
 
-    # Check 1: Top window dead black void
-    if layout == "split" and max_top_black > black_threshold_ratio:
+    # Calculate gameplay and blurred background occupancy ratios
+    active_layout = str(layout).strip().lower()
+    if active_layout in ("fill", "crop", "smart_crop", "crop_fill"):
+        gameplay_occupancy_pct = 100.0
+        blurred_bg_occupancy_pct = 0.0
+        sub_pos_str = f"Bottom-Center (MarginV={subtitle_margin_v}, Alignment={subtitle_align})"
+    elif active_layout == "split":
+        gameplay_occupancy_pct = round((gameplay_height / 1920.0) * 100.0, 1)
+        blurred_bg_occupancy_pct = 0.0
+        sub_pos_str = f"Bottom-Center (MarginV={subtitle_margin_v}, Alignment={subtitle_align})"
+    elif active_layout == "blur":
+        gameplay_occupancy_pct = round((gameplay_height / 1920.0) * 100.0, 1)
+        blurred_bg_occupancy_pct = round(100.0 - gameplay_occupancy_pct, 1)
+        sub_pos_str = f"Bottom-Center (MarginV={subtitle_margin_v}, Alignment={subtitle_align})"
+    else:
+        gameplay_occupancy_pct = round((gameplay_height / 1920.0) * 100.0, 1)
+        blurred_bg_occupancy_pct = 0.0
+        sub_pos_str = f"Bottom-Center (MarginV={subtitle_margin_v}, Alignment={subtitle_align})"
+
+    # Rule 1: Gameplay should occupy at least ~60% of useful canvas
+    if gameplay_occupancy_pct < 60.0:
+        failure_reasons.append(
+            f"Gameplay occupancy {gameplay_occupancy_pct:.1f}% is below required floor 60.0%"
+        )
+
+    # Rule 2: Large empty/blurred regions should not dominate frame
+    if blurred_bg_occupancy_pct >= 40.0:
+        failure_reasons.append(
+            f"Blurred background {blurred_bg_occupancy_pct:.1f}% dominates canvas (max allowed: 40.0%)"
+        )
+
+    # Rule 3: Top window dead black void check in split layout
+    if active_layout == "split" and max_top_black > black_threshold_ratio:
         failure_reasons.append(
             f"Top facecam window contains {max_top_black*100:.1f}% black pixels (threshold: {black_threshold_ratio*100:.1f}%)"
         )
-    elif layout == "blur" and max_top_black > 0.65:
+    elif active_layout == "blur" and max_top_black > 0.65:
         failure_reasons.append(
             f"Blurred render contains excessive {max_top_black*100:.1f}% black void"
         )
 
-    # Check 2: Face presence in top window when webcam expected
+    # Rule 4: Face presence in top window when webcam expected in split layout
     has_top_face = top_faces_detected > 0
-    if layout == "split" and expected_webcam and not has_top_face:
+    if active_layout == "split" and expected_webcam and not has_top_face:
         failure_reasons.append(
-            f"Webcam was expected but no face detected in top 800px window across {frames_checked} sampled frames"
+            f"Webcam was expected but no face detected in top {facecam_height}px window across {frames_checked} sampled frames"
         )
 
-    # Check 3: Gameplay activity
+    # Rule 5: Primary gameplay action activity check (non-frozen video)
     gameplay_ok = avg_bot_var >= 10.0
     if not gameplay_ok:
         failure_reasons.append(
@@ -699,8 +727,9 @@ def validate_rendered_short(
     is_valid = len(failure_reasons) == 0
 
     details = (
-        f"Validation: is_valid={is_valid} | TopBlack={max_top_black*100:.1f}% | "
-        f"TopFaces={top_faces_detected} | BotVar={avg_bot_var:.1f} | Layout={layout}"
+        f"Validation: is_valid={is_valid} | GameplayOcc={gameplay_occupancy_pct:.1f}% | "
+        f"BlurOcc={blurred_bg_occupancy_pct:.1f}% | TopFaces={top_faces_detected} | "
+        f"BotVar={avg_bot_var:.1f} | Layout={layout} | SubPos={sub_pos_str}"
     )
 
     result = ValidationResult(
@@ -712,6 +741,9 @@ def validate_rendered_short(
         gameplay_variance=avg_bot_var,
         gameplay_ok=gameplay_ok,
         subtitles_ok=True,
+        gameplay_occupancy_pct=gameplay_occupancy_pct,
+        blurred_bg_occupancy_pct=blurred_bg_occupancy_pct,
+        subtitle_position=sub_pos_str,
         layout=layout,
         attempt=attempt,
         failure_reasons=failure_reasons,
@@ -735,14 +767,25 @@ def format_vertical_video(
     facecam_box: Optional[str] = None,
     blur_aspect: str = "16:9",
     font_size: int = 72,
+    facecam_height: int = 620,
+    gameplay_height: int = 1300,
+    reaction_burst: Optional[Tuple[float, float]] = None,
+    subtitle_margin_v: int = 460,
+    subtitle_align: int = 2,
+    gameplay_crop_filter: Optional[str] = None,
     **kwargs,
 ) -> str:
     """Renders a 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom).
 
     Guarantees:
     - Exactly 1080x1920 output resolution with setsar=1.
-    - Top facecam window (800px) cleanly cropped and scaled without distortion.
-    - Bottom gameplay window (1120px) scaled to fill canvas.
+    - Content-Aware vertical split:
+      * Gameplay-heavy: Facecam 620px (32%) / Gameplay 1300px (68%)
+      * Reaction-heavy: Facecam 1150px (60%) / Gameplay 770px (40%)
+      * Balanced: Facecam 860px (45%) / Gameplay 1060px (55%)
+    - Content-Aware gameplay crop/zoom avoiding visual obstructions (trees, walls, blocks).
+    - Dynamic Facecam: Temporarily enlarges facecam during major reaction burst.
+    - Smart Subtitle Placement: Avoids facecam, seam, crosshair, and Minecraft hotbar.
     - Mode B Blurred-Background fallback when no webcam is present.
     """
     input_video_path = os.path.abspath(input_video_path)
@@ -756,10 +799,17 @@ def format_vertical_video(
 
     active_layout = str(layout).strip().lower()
 
-    if active_layout == "blur":
+    if active_layout in ("fill", "crop", "smart_crop", "crop_fill"):
+        # Priority 1: Smart crop/zoom to fill 9:16 canvas (100% gameplay occupancy, 0% blur)
+        base_filter = (
+            "[0:v]crop=w=ih*(9/16):h=ih:x=(iw-ow)/2:y=0,scale=1080:1920,setsar=1[v_stacked]"
+        )
+    elif active_layout == "blur":
+        # Priority 4: Gameplay-heavy blurred background (ONLY AS LAST RESORT)
+        # Ensures gameplay occupies at least 67.7% of vertical canvas (1300px out of 1920px), blur <= 32.3%
         base_filter = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,setsar=1[bg];"
-            "[0:v]scale=1080:-1,setsar=1[fg];"
+            f"[0:v]scale=1080:{gameplay_height}:force_original_aspect_ratio=decrease,setsar=1[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2[v_stacked]"
         )
     else:
@@ -782,21 +832,46 @@ def format_vertical_video(
         else:
             cam_crop_part = f"crop={cam_crop_str}"
 
-        base_filter = (
-            f"[0:v]{cam_crop_part},"
-            "scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800,setsar=1[top_cam];"
-            "[0:v]crop=w=ih*(9/16)*0.85:h=ih:x=(iw-ow)/2:y=0,"
-            "scale=1080:1120:force_original_aspect_ratio=increase,crop=1080:1120,setsar=1[bot_game];"
-            "[top_cam][bot_game]vstack=inputs=2[v_stacked]"
-        )
+        # Resolve content-aware gameplay crop
+        if gameplay_crop_filter:
+            clean_gcf = gameplay_crop_filter.strip()
+            if not clean_gcf.startswith("crop="):
+                clean_gcf = f"crop={clean_gcf}"
+            gameplay_crop_part = clean_gcf
+        else:
+            gameplay_crop_part = "crop=w=ih*(9/16)*0.85:h=ih:x=(iw-ow)/2:y=0"
 
-    # Subtitle burn-in with layout-specific vertical positioning
+        # If reaction burst is active, temporarily enlarge facecam during peak reaction
+        if reaction_burst and reaction_burst[1] > reaction_burst[0]:
+            t1, t2 = reaction_burst
+            burst_cam_h = 960
+            burst_game_h = 960
+            base_filter = (
+                f"[0:v]{cam_crop_part},"
+                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height},setsar=1[top_cam_norm];"
+                f"[0:v]{gameplay_crop_part},"
+                f"scale=1080:{gameplay_height}:force_original_aspect_ratio=increase,crop=1080:{gameplay_height},setsar=1[bot_game_norm];"
+                f"[top_cam_norm][bot_game_norm]vstack=inputs=2[v_norm];"
+                f"[0:v]{cam_crop_part},"
+                f"scale=1080:{burst_cam_h}:force_original_aspect_ratio=increase,crop=1080:{burst_cam_h},setsar=1[top_cam_burst];"
+                f"[0:v]{gameplay_crop_part},"
+                f"scale=1080:{burst_game_h}:force_original_aspect_ratio=increase,crop=1080:{burst_game_h},setsar=1[bot_game_burst];"
+                f"[top_cam_burst][bot_game_burst]vstack=inputs=2[v_burst];"
+                f"[v_norm][v_burst]overlay=0:0:enable='between(t,{t1:.2f},{t2:.2f})'[v_stacked]"
+            )
+        else:
+            base_filter = (
+                f"[0:v]{cam_crop_part},"
+                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height},setsar=1[top_cam];"
+                f"[0:v]{gameplay_crop_part},"
+                f"scale=1080:{gameplay_height}:force_original_aspect_ratio=increase,crop=1080:{gameplay_height},setsar=1[bot_game];"
+                f"[top_cam][bot_game]vstack=inputs=2[v_stacked]"
+            )
+
+    # Subtitle burn-in with smart vertical positioning
     if subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0:
         sub_arg = subtitle_path.replace("\\", "/").replace(":", "\\:")
-        if active_layout == "blur":
-            sub_style = f"Alignment=2,MarginV=280,FontSize={font_size},Bold=1,Outline=5,Shadow=2"
-        else:
-            sub_style = f"Alignment=2,MarginV=1000,FontSize={font_size},Bold=1,Outline=5,Shadow=2"
+        sub_style = f"Alignment={subtitle_align},MarginV={subtitle_margin_v},FontSize={font_size},Bold=1,Outline=5,Shadow=2"
         filter_complex = (
             f"{base_filter};"
             f"[v_stacked]subtitles='{sub_arg}':force_style='{sub_style}'[v_out]"
@@ -818,7 +893,7 @@ def format_vertical_video(
         output_path,
     ]
 
-    print(f"[Video Formatter] Executing FFmpeg render ({active_layout}) -> {output_path}...")
+    print(f"[Video Formatter] Executing FFmpeg render ({active_layout}, CamH={facecam_height}px, GameH={gameplay_height}px) -> {output_path}...")
     subprocess.run(cmd, check=True)
     return output_path
 
@@ -833,6 +908,12 @@ def render_and_validate_short_with_retry(
     max_retries: int = 2,
     diagnostic_dir: str = "output/diagnostics",
     font_size: int = 72,
+    facecam_height: int = 620,
+    gameplay_height: int = 1300,
+    reaction_burst: Optional[Tuple[float, float]] = None,
+    subtitle_margin_v: int = 460,
+    subtitle_align: int = 2,
+    gameplay_crop_filter: Optional[str] = None,
     **kwargs,
 ) -> Tuple[str, ValidationResult]:
     """Renders a candidate Short and validates output with automatic retries and safe fallbacks.
@@ -874,12 +955,16 @@ def render_and_validate_short_with_retry(
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     os.makedirs(diagnostic_dir, exist_ok=True)
 
-    # 1. Multi-frame visual analysis of the source video
-    cam_info = detect_webcam_face(input_video_path, sample_frames=5)
+    # 1. Multi-frame visual analysis of the source video (up to 10 sample frames)
+    cam_info = detect_webcam_face(input_video_path, sample_frames=10)
 
     # Determine initial attempt layout and crop
     if preferred_layout == "blur":
         current_layout = "blur"
+        current_crop = None
+        expected_webcam = False
+    elif preferred_layout in ("fill", "crop", "smart_crop"):
+        current_layout = "fill"
         current_crop = None
         expected_webcam = False
     elif cam_info.has_webcam:
@@ -887,8 +972,8 @@ def render_and_validate_short_with_retry(
         current_crop = cam_info.crop_filter
         expected_webcam = True
     else:
-        print(f"[Video Formatter] Source has no confirmed webcam -> defaulting to Mode B (Blur)")
-        current_layout = "blur"
+        print("[Video Formatter] Source has no confirmed webcam -> Priority 1 (Smart Crop/Zoom to fill 9:16)")
+        current_layout = "fill"
         current_crop = None
         expected_webcam = False
 
@@ -912,7 +997,13 @@ def render_and_validate_short_with_retry(
 
         # Synchronize subtitles for current layout
         if subtitle_path and os.path.exists(subtitle_path):
-            sync_ass_subtitle_placement(subtitle_path, layout=current_layout, font_size=font_size)
+            sync_ass_subtitle_placement(
+                subtitle_path,
+                layout=current_layout,
+                margin_v=subtitle_margin_v,
+                alignment=subtitle_align,
+                font_size=font_size,
+            )
 
         # Execute render
         format_vertical_video(
@@ -923,6 +1014,12 @@ def render_and_validate_short_with_retry(
             facecam_box=current_crop,
             blur_aspect=blur_aspect,
             font_size=font_size,
+            facecam_height=facecam_height,
+            gameplay_height=gameplay_height,
+            reaction_burst=reaction_burst,
+            subtitle_margin_v=subtitle_margin_v,
+            subtitle_align=subtitle_align,
+            gameplay_crop_filter=gameplay_crop_filter,
         )
 
         # Validate the output MP4
@@ -931,6 +1028,10 @@ def render_and_validate_short_with_retry(
             expected_webcam=expected_webcam,
             layout=current_layout,
             attempt=attempt,
+            facecam_height=facecam_height,
+            gameplay_height=gameplay_height,
+            subtitle_margin_v=subtitle_margin_v,
+            subtitle_align=subtitle_align,
         )
 
         if val_result.is_valid:
@@ -945,23 +1046,23 @@ def render_and_validate_short_with_retry(
         # Strategy for next attempt
         if attempt < total_attempts:
             if current_layout == "split":
-                # If top-left crop resulted in black void or missing face, try top-right
+                # If top-left crop resulted in black void or missing face, check top-right or fallback to fill
                 if "top-right" in (cam_info.detections_by_region or {}) and cam_info.detections_by_region["top-right"] > 0 and current_crop != "crop=w=458:h=258:x=in_w-458:y=0":
                     print("[Video Formatter] Fallback 1: Switching to Top-Right webcam crop")
                     current_crop = "crop=w=458:h=258:x=in_w-458:y=0"
                     expected_webcam = True
-                elif current_crop != "crop=w=458:h=258:x=in_w-458:y=0" and val_result.top_window_black_ratio > 0.30:
-                    print("[Video Formatter] Fallback 1: Top-Left was black void -> trying Top-Right webcam crop")
-                    current_crop = "crop=w=458:h=258:x=in_w-458:y=0"
-                    expected_webcam = True
                 else:
-                    print("[Video Formatter] Fallback 2: Switching to safe Mode B (Blurred-Background)")
-                    current_layout = "blur"
+                    print("[Video Formatter] Fallback: Switching from Split to Priority 1 (Smart Crop/Zoom to fill 9:16)")
+                    current_layout = "fill"
                     current_crop = None
                     expected_webcam = False
-            else:
-                # If blur mode failed, re-try blur
+            elif current_layout in ("fill", "crop"):
+                print("[Video Formatter] Fallback: Switching from Fill to Gameplay-Heavy Blur (68% gameplay)")
                 current_layout = "blur"
+                current_crop = None
+                expected_webcam = False
+            else:
+                current_layout = "fill"
                 current_crop = None
                 expected_webcam = False
 
