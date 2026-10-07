@@ -2,6 +2,9 @@ name: Daily DrDonut Shorts Pipeline
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 concurrency:
   group: production-autopilot
@@ -87,6 +90,7 @@ jobs:
           COOKIES_DATA: ${{ secrets.COOKIES_TXT }}
         run: |
           echo "GEMINI_API_KEY=$GEMINI_KEY" > .env
+          echo "GEMINI_MODEL=gemini-2.5-flash" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
           echo "$TOKEN_DATA" > token.json
           echo "$COOKIES_DATA" > cookies.txt
@@ -113,6 +117,8 @@ jobs:
           python -m pip show yt-dlp-ejs
 
       - name: Run Daily Autopilot Pipeline
+        env:
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
         run: |
           echo "=== Python version ==="
           python --version

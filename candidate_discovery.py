@@ -395,7 +395,27 @@ def cluster_and_deduplicate_candidates(
     and merging any overlapping/proximate signals within min_separation_seconds
     into the anchor's consensus cluster.
     """
-    if not raw_candidates:
+    # Validate and filter raw candidates to isolate malformed inputs
+    valid_raw: List[Dict[str, Any]] = []
+    for idx, c in enumerate(raw_candidates, start=1):
+        if not isinstance(c, dict):
+            print(f"[Discovery] Skipping malformed raw candidate #{idx} (not a dict): {c!r}")
+            continue
+        try:
+            cs = float(c.get("clip_start", -1.0))
+            ce = float(c.get("clip_end", -1.0))
+            if cs < 0.0 or ce <= cs:
+                print(f"[Discovery] Skipping malformed raw candidate #{idx}: invalid timestamp interval [{cs}s -> {ce}s]")
+                continue
+            c_copy = dict(c)
+            c_copy["clip_start"] = cs
+            c_copy["clip_end"] = ce
+            valid_raw.append(c_copy)
+        except (ValueError, TypeError) as ex:
+            print(f"[Discovery] Skipping malformed raw candidate #{idx} ({ex})")
+            continue
+
+    if not valid_raw:
         return []
 
     # Sort all raw candidates by signal strength / importance descending
@@ -415,7 +435,7 @@ def cluster_and_deduplicate_candidates(
         strength = float(c.get("strength", 0.0))
         return (prio, strength)
 
-    sorted_by_strength = sorted(raw_candidates, key=cand_rank_key, reverse=True)
+    sorted_by_strength = sorted(valid_raw, key=cand_rank_key, reverse=True)
 
     event_clusters: List[Dict[str, Any]] = []
 
@@ -513,10 +533,20 @@ def score_candidate_pool(
     """Runs full viral potential scoring and standalone comprehension scoring on candidate pool."""
     scored = []
 
-    for cand in candidates:
-        c_start = float(cand["clip_start"])
-        c_end = float(cand["clip_end"])
-        c_dur = c_end - c_start
+    for idx, cand in enumerate(candidates, start=1):
+        if not isinstance(cand, dict):
+            print(f"[Discovery] Skipping malformed candidate #{idx} during scoring: not a dict ({cand!r})")
+            continue
+        try:
+            c_start = float(cand.get("clip_start", -1.0))
+            c_end = float(cand.get("clip_end", -1.0))
+            if c_start < 0.0 or c_end <= c_start:
+                print(f"[Discovery] Skipping malformed candidate #{idx} during scoring: invalid interval [{c_start}s -> {c_end}s]")
+                continue
+            c_dur = c_end - c_start
+        except (ValueError, TypeError) as ex:
+            print(f"[Discovery] Skipping malformed candidate #{idx} during scoring: {ex}")
+            continue
 
         # Extract transcript in window
         window_segs = [s for s in transcript_segments if c_start - 2.0 <= s.get("start", 0.0) <= c_end + 2.0]
@@ -692,9 +722,19 @@ def refine_top_k_candidates(
     refined_list = []
     used_titles = list(used_titles) if used_titles else []
 
-    for cand in top_candidates[:top_k]:
-        raw_start = float(cand["clip_start"])
-        raw_end = float(cand["clip_end"])
+    for idx, cand in enumerate(top_candidates[:top_k], start=1):
+        if not isinstance(cand, dict):
+            print(f"[Discovery] Skipping malformed candidate #{idx} during refinement: not a dict ({cand!r})")
+            continue
+        try:
+            raw_start = float(cand.get("clip_start", -1.0))
+            raw_end = float(cand.get("clip_end", -1.0))
+            if raw_start < 0.0 or raw_end <= raw_start:
+                print(f"[Discovery] Skipping malformed candidate #{idx} during refinement: invalid interval [{raw_start}s -> {raw_end}s]")
+                continue
+        except (ValueError, TypeError) as ex:
+            print(f"[Discovery] Skipping malformed candidate #{idx} during refinement: {ex}")
+            continue
 
         # 1. Opening hook optimization
         opening_eval = evaluate_opening_candidates(

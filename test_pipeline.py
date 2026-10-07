@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import shutil
+import time
 from typing import Any, Dict, List, Optional
 
 import yt_dlp
@@ -21,7 +22,12 @@ from video_formatter import (
     ValidationResult,
     WebcamInfo,
 )
-from llm_curator import evaluate_and_refine_candidates, get_gemini_api_key
+from llm_curator import (
+    evaluate_and_refine_candidates,
+    get_gemini_api_key,
+    resolve_gemini_model,
+    GeminiModelConfigError,
+)
 from visual_optimizer import analyze_opening_frames
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -204,8 +210,18 @@ def transcribe_candidate_context_audio(
     eval_candidates = candidates[:max_candidates_to_transcribe]
 
     for idx, cand in enumerate(eval_candidates, start=1):
-        c_start = float(cand["clip_start"])
-        c_end = float(cand["clip_end"])
+        if not isinstance(cand, dict):
+            print(f"[Transcribing] Skipping malformed candidate #{idx} (not a dict)")
+            continue
+        try:
+            c_start = float(cand.get("clip_start", -1.0))
+            c_end = float(cand.get("clip_end", -1.0))
+            if c_start < 0.0 or c_end <= c_start:
+                print(f"[Transcribing] Skipping malformed candidate #{idx} (invalid interval [{c_start}s -> {c_end}s])")
+                continue
+        except (ValueError, TypeError) as ex:
+            print(f"[Transcribing] Skipping malformed candidate #{idx} ({ex})")
+            continue
         slice_start = max(0.0, c_start - context_buffer_sec)
         slice_duration = (c_end - c_start) + (context_buffer_sec * 2)
 
@@ -395,7 +411,7 @@ def run_pipeline(
     top_heatmap_n: int = 25,
     render_shorts: bool = True,
     gemini_api_key: Optional[str] = None,
-    gemini_model: str = "gemini-1.5-flash",
+    gemini_model: Optional[str] = None,
     min_viral_score: float = 7.5,
     layout: str = "split",
     facecam_pos: str = "auto",
@@ -407,17 +423,31 @@ def run_pipeline(
     font_size: int = 72,
 ):
     """Executes the complete YouTube highlight clipper pipeline with Gemini curation."""
+    t_source_start = time.time()
+    t_metadata = 0.0
+    t_heatmap = 0.0
+    t_audio_download = 0.0
+    t_audio_analysis = 0.0
+    t_transcription = 0.0
+    t_llm_ranking = 0.0
+    t_rendering = 0.0
+
+    resolved_gemini_model = resolve_gemini_model(gemini_model)
+
     print("=" * 80)
     print("  AI YOUTUBE HIGHLIGHT CLIPPER - MULTI-SIGNAL & LLM EDITORIAL PIPELINE")
     print("=" * 80)
-    print(f"Target URL: {youtube_url}\n")
+    print(f"Target URL: {youtube_url}")
+    print(f"Gemini Model: {resolved_gemini_model}\n")
 
     # Step 1: Ingestion & Metadata
     print("[1/6] Ingesting YouTube video metadata...")
+    t_m0 = time.time()
     ingestion = get_configured_ingestion(youtube_url, download_dir="downloads")
     metadata = ingestion.extract_metadata()
-    video_id = metadata.get("id") or "video"
+    t_metadata = time.time() - t_m0
 
+    video_id = metadata.get("id") or "video"
     print(f"  * Title   : {metadata.get('title')}")
     print(f"  * ID      : {video_id}")
     print(f"  * Channel : {metadata.get('uploader')}")
@@ -433,7 +463,10 @@ def run_pipeline(
 
     # Step 2: Heatmap Parsing
     print(f"[2/6] Parsing 'Most Replayed' heatmap data across entire stream (sampling up to {top_heatmap_n * 2} intervals)...")
+    t_h0 = time.time()
     raw_heatmap_peaks = ingestion.get_heatmap_peaks(top_n=top_heatmap_n * 2)
+    t_heatmap = time.time() - t_h0
+
     if effective_skip_intro > 0:
         heatmap_peaks = [p for p in raw_heatmap_peaks if p["start_time"] >= effective_skip_intro][:top_heatmap_n]
     else:
@@ -455,8 +488,11 @@ def run_pipeline(
 
     # Step 3: Audio Ingestion & Download
     print("[3/6] Downloading/loading audio track...")
+    t_ad0 = time.time()
     audio_path = ingestion.download_audio()
-    file_size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+    t_audio_download = time.time() - t_ad0
+
+    file_size_mb = os.path.getsize(audio_path) / (1024 * 1024) if os.path.exists(audio_path) else 0.0
     print(f"  * Audio path: {audio_path}")
     print(f"  * File size : {file_size_mb:.2f} MB\n")
 
@@ -465,12 +501,15 @@ def run_pipeline(
         f"[4/6] Scanning audio for screaming/volume spikes across stream "
         f"(threshold={threshold_factor}x avg, min_gap={min_gap_seconds}s, skip_intro={effective_skip_intro:.0f}s)..."
     )
+    t_aa0 = time.time()
     audio_peaks = detect_audio_peaks(
         audio_path,
         threshold_factor=threshold_factor,
         min_gap_seconds=min_gap_seconds,
         min_start_time=effective_skip_intro,
     )
+    t_audio_analysis = time.time() - t_aa0
+
     print(f"  Detected {len(audio_peaks)} distinct volume spike(s) after {effective_skip_intro:.0f}s:")
     for idx, t in enumerate(audio_peaks[:10], start=1):
         print(f"    {idx}. {format_timestamp(t)} ({t:6.2f}s)")
@@ -495,8 +534,8 @@ def run_pipeline(
         for hp in heatmap_peaks:
             raw_signals.append({
                 "signal": SIGNAL_HEATMAP,
-                "clip_start": max(0.0, hp["time"] - 14.0),
-                "clip_end": min(total_duration, hp["time"] + 14.0),
+                "clip_start": max(0.0, hp["time"] - 14.0) if "time" in hp else max(0.0, hp.get("start_time", 0.0)),
+                "clip_end": min(total_duration, hp["time"] + 14.0) if "time" in hp else min(total_duration, hp.get("end_time", 25.0)),
                 "strength": hp.get("value", 0.8),
                 "heatmap_value": hp.get("value", 0.8),
                 "reason": f"Audience engagement heatmap peak ({hp.get('value', 0.8):.2f})",
@@ -549,7 +588,7 @@ def run_pipeline(
         else:
             all_candidates = raw_candidates
 
-    dual_matches = [c for c in all_candidates if c["type"] == "DUAL_SIGNAL"]
+    dual_matches = [c for c in all_candidates if c.get("type") == "DUAL_SIGNAL"]
     print(
         f"  Total Candidates across stream: {len(all_candidates)} | "
         f"Multi/Dual-Signal (High Confidence): {len(dual_matches)}"
@@ -561,10 +600,14 @@ def run_pipeline(
 
     target_eval_count = min(len(all_candidates), 30)
 
-    dual_cands = [c for c in all_candidates if c["type"] == "DUAL_SIGNAL"]
-    heatmap_cands = [c for c in all_candidates if c["type"] == "HEATMAP_ONLY"]
-    heatmap_cands.sort(key=lambda c: c.get("heatmap_value", 0.0), reverse=True)
-    audio_cands = [c for c in all_candidates if c["type"] == "AUDIO_ONLY"]
+    dual_cands = [c for c in all_candidates if c.get("type") == "DUAL_SIGNAL"]
+    heatmap_cands = [c for c in all_candidates if c.get("type") == "HEATMAP_ONLY"]
+    heatmap_cands.sort(key=lambda c: float(c.get("heatmap_value", 0.0)), reverse=True)
+    audio_cands = [c for c in all_candidates if c.get("type") == "AUDIO_ONLY"]
+    other_cands = [
+        c for c in all_candidates
+        if c.get("type") not in ("DUAL_SIGNAL", "HEATMAP_ONLY", "AUDIO_ONLY")
+    ]
 
     selected_cands: List[Dict[str, Any]] = []
     selected_cands.extend(dual_cands)
@@ -579,14 +622,46 @@ def run_pipeline(
             selected_cands.extend(audio_cands)
         else:
             step = len(audio_cands) / float(slots_left)
-            sampled_audio = [audio_cands[int(i * step)] for i in range(slots_left)]
+            sampled_audio = [audio_cands[min(int(i * step), len(audio_cands) - 1)] for i in range(slots_left)]
             selected_cands.extend(sampled_audio)
 
-    candidates_to_evaluate = selected_cands[:target_eval_count]
-    candidates_to_evaluate.sort(key=lambda c: c["clip_start"])
+    slots_left = target_eval_count - len(selected_cands)
+    if slots_left > 0 and other_cands:
+        selected_cands.extend(other_cands[:slots_left])
 
-    first_start = candidates_to_evaluate[0]["clip_start"]
-    last_start = candidates_to_evaluate[-1]["clip_start"]
+    # If any slots still remain, fill with any remaining candidates
+    slots_left = target_eval_count - len(selected_cands)
+    if slots_left > 0:
+        seen = {id(c) for c in selected_cands}
+        remaining = [c for c in all_candidates if id(c) not in seen]
+        selected_cands.extend(remaining[:slots_left])
+
+    # Filter out malformed candidates safely
+    valid_selected: List[Dict[str, Any]] = []
+    for idx, c in enumerate(selected_cands, start=1):
+        if not isinstance(c, dict):
+            print(f"  [Discovery] Skipping malformed candidate #{idx}: not a dict ({c!r})")
+            continue
+        try:
+            cs = float(c.get("clip_start", -1.0))
+            ce = float(c.get("clip_end", -1.0))
+            if cs < 0.0 or ce <= cs:
+                print(f"  [Discovery] Skipping malformed candidate #{idx}: invalid interval [{cs}s -> {ce}s]")
+                continue
+            valid_selected.append(c)
+        except (ValueError, TypeError) as ex:
+            print(f"  [Discovery] Skipping malformed candidate #{idx}: {ex}")
+            continue
+
+    candidates_to_evaluate = valid_selected[:target_eval_count]
+    candidates_to_evaluate.sort(key=lambda c: float(c.get("clip_start", 0.0)))
+
+    if not candidates_to_evaluate:
+        print("  Notice: No valid candidates available to evaluate after selection.")
+        return {}
+
+    first_start = float(candidates_to_evaluate[0]["clip_start"])
+    last_start = float(candidates_to_evaluate[-1]["clip_start"])
     print(
         f"  Selected {len(candidates_to_evaluate)} global candidate spikes spanning "
         f"from {format_timestamp(first_start)} to {format_timestamp(last_start)} for LLM ranking."
@@ -594,21 +669,25 @@ def run_pipeline(
 
     # Step 6: Whisper Transcription & Gemini LLM Curation
     print(f"\n[6/6] AI Editorial Filtering & Narrative Boundary Trimming (Gemini)...")
+    t_tr0 = time.time()
     transcript_segments = transcribe_candidate_context_audio(
         full_audio_path=audio_path,
         candidates=candidates_to_evaluate,
         model_size="base",
         max_candidates_to_transcribe=len(candidates_to_evaluate),
     )
+    t_transcription = time.time() - t_tr0
 
+    t_llm0 = time.time()
     curated_candidates = evaluate_and_refine_candidates(
         transcript_segments=transcript_segments,
         candidates=candidates_to_evaluate,
         api_key=gemini_api_key,
         min_score=min_viral_score,
-        model_name=gemini_model,
+        model_name=resolved_gemini_model,
         top_k=max_shorts,
     )
+    t_llm_ranking = time.time() - t_llm0
 
     for c in curated_candidates:
         c["video_id"] = video_id
@@ -620,6 +699,7 @@ def run_pipeline(
     rendered_shorts = []
     rendered_items = []
     rejected_items = []
+    t_rend0 = time.time()
     if render_shorts and curated_candidates:
         unique_clips = []
         for c in curated_candidates:
@@ -657,6 +737,7 @@ def run_pipeline(
         print("  Upholding Principle 10 & 24: No low-potential clips will be manufactured.")
         print("  Prioritizing quality over quantity for @dr.donut_clipzzz.")
         print("=" * 80 + "\n")
+    t_rendering = time.time() - t_rend0
 
     # Batch Summary & Visual Validation Report
     total_evaluated = len(rendered_items) + len(rejected_items)
@@ -740,6 +821,30 @@ def run_pipeline(
     if not keep_temp:
         cleanup_downloads_dir("downloads")
 
+    t_total = time.time() - t_source_start
+    timings = {
+        "metadata_time": round(t_metadata, 2),
+        "heatmap_time": round(t_heatmap, 2),
+        "audio_download_time": round(t_audio_download, 2),
+        "audio_analysis_time": round(t_audio_analysis, 2),
+        "transcription_time": round(t_transcription, 2),
+        "llm_ranking_time": round(t_llm_ranking, 2),
+        "rendering_time": round(t_rendering, 2),
+        "total_source_time": round(t_total, 2),
+    }
+
+    print("-" * 60)
+    print(f"SOURCE PROCESSING TIMING BREAKDOWN ({video_id}):")
+    print(f"  - Metadata time       : {timings['metadata_time']:6.2f}s")
+    print(f"  - Heatmap time        : {timings['heatmap_time']:6.2f}s")
+    print(f"  - Audio download time : {timings['audio_download_time']:6.2f}s")
+    print(f"  - Audio analysis time : {timings['audio_analysis_time']:6.2f}s")
+    print(f"  - Transcription time  : {timings['transcription_time']:6.2f}s")
+    print(f"  - LLM ranking time    : {timings['llm_ranking_time']:6.2f}s")
+    print(f"  - Rendering time      : {timings['rendering_time']:6.2f}s")
+    print(f"  - Total source time   : {timings['total_source_time']:6.2f}s")
+    print("-" * 60 + "\n")
+
     return {
         "metadata": metadata,
         "heatmap_peaks": heatmap_peaks,
@@ -750,6 +855,7 @@ def run_pipeline(
         "rendered_items": rendered_items,
         "rejected_items": rejected_items,
         "published_shorts": published_shorts,
+        "timings": timings,
     }
 
 
@@ -763,7 +869,7 @@ def main():
     parser.add_argument("--skip-intro", type=float, default=180.0, help="Seconds to ignore at start for lobby suppression (default: 180.0)")
     parser.add_argument("--max-shorts", type=int, default=5, help="Maximum number of approved Shorts to render (default: 5)")
     parser.add_argument("--api-key", type=str, default=None, help="Google Gemini API key")
-    parser.add_argument("--model", type=str, default="gemini-1.5-flash", help="Gemini model for curation (default: gemini-1.5-flash)")
+    parser.add_argument("--model", type=str, default=None, help="Gemini model for curation (default: GEMINI_MODEL env or gemini-2.5-flash)")
     parser.add_argument("--min-score", type=float, default=7.5, help="Minimum viral score threshold for LLM approval (default: 7.5)")
     parser.add_argument("--layout", type=str, choices=["split", "blur"], default="split", help="Visual format layout (default: split)")
     parser.add_argument("--blur-aspect", type=str, default="16:9", help="Aspect ratio for blur layout (default: 16:9)")

@@ -529,50 +529,57 @@ def select_daily_quota_candidates(
     candidates_ge_75 = 0
     candidates_ge_80 = 0
 
-    for c in candidates:
-        score = float(c.get("viral_score", 0.0))
-        if score <= 10.0:
-            score = score * 10.0
-
-        standalone = c.get("standalone_score")
-        if standalone is None and isinstance(c.get("breakdown"), dict):
-            standalone = c["breakdown"].get("standalone_understanding")
-        standalone_val = float(standalone) if standalone is not None else 8.0
-
-        if score >= 75.0:
-            candidates_ge_75 += 1
-        if score >= 80.0:
-            candidates_ge_80 += 1
-
-        # Strict floor checks: score >= 75.0 and standalone >= 7.0
-        tier = classify_candidate_tier(score, standalone_val)
-        if tier == "TIER_C":
+    for idx, c in enumerate(candidates, start=1):
+        if not isinstance(c, dict):
+            print(f"[Autopilot] Skipping malformed candidate #{idx} (not a dict: {c!r})")
             continue
+        try:
+            score = float(c.get("viral_score", 0.0))
+            if score <= 10.0:
+                score = score * 10.0
 
-        # Title accuracy check
-        title_accuracy = float(c.get("title_accuracy_score", 8.5))
-        if title_accuracy < 8.0:
+            standalone = c.get("standalone_score")
+            if standalone is None and isinstance(c.get("breakdown"), dict):
+                standalone = c["breakdown"].get("standalone_understanding")
+            standalone_val = float(standalone) if standalone is not None else 8.0
+
+            if score >= 75.0:
+                candidates_ge_75 += 1
+            if score >= 80.0:
+                candidates_ge_80 += 1
+
+            # Strict floor checks: score >= 75.0 and standalone >= 7.0
+            tier = classify_candidate_tier(score, standalone_val)
+            if tier == "TIER_C":
+                continue
+
+            # Title accuracy check
+            title_accuracy = float(c.get("title_accuracy_score", 8.5))
+            if title_accuracy < 8.0:
+                continue
+
+            # Human scroll-stop check
+            if c.get("scroll_stop_worthy") is False:
+                continue
+
+            # Duration check
+            start_t = float(c.get("refined_start", c.get("clip_start", 0.0)))
+            end_t = float(c.get("refined_end", c.get("clip_end", start_t + 25.0)))
+            dur = end_t - start_t
+            if dur < 14.0 or dur > 60.0:
+                continue
+
+            c_copy = dict(c)
+            c_copy["viral_score"] = round(score, 1)
+            c_copy["standalone_score"] = round(standalone_val, 1)
+            c_copy["tier"] = tier
+            c_copy["duration"] = round(dur, 1)
+            c_copy["refined_start"] = start_t
+            c_copy["refined_end"] = end_t
+            valid_candidates.append(c_copy)
+        except (ValueError, TypeError) as ex:
+            print(f"[Autopilot] Skipping malformed candidate #{idx}: {ex}")
             continue
-
-        # Human scroll-stop check
-        if c.get("scroll_stop_worthy") is False:
-            continue
-
-        # Duration check
-        start_t = float(c.get("refined_start", c.get("clip_start", 0.0)))
-        end_t = float(c.get("refined_end", c.get("clip_end", start_t + 25.0)))
-        dur = end_t - start_t
-        if dur < 14.0 or dur > 60.0:
-            continue
-
-        c_copy = dict(c)
-        c_copy["viral_score"] = round(score, 1)
-        c_copy["standalone_score"] = round(standalone_val, 1)
-        c_copy["tier"] = tier
-        c_copy["duration"] = round(dur, 1)
-        c_copy["refined_start"] = start_t
-        c_copy["refined_end"] = end_t
-        valid_candidates.append(c_copy)
 
     # Sort descending by score before anti-cannibalization to keep highest-scoring moments
     valid_candidates.sort(key=lambda x: float(x.get("viral_score", 0.0)), reverse=True)
@@ -750,7 +757,7 @@ def run_daily_autopilot(
     output_dir: str = "output",
     keep_output: bool = False,
     gemini_api_key: Optional[str] = None,
-    gemini_model: str = "gemini-1.5-flash",
+    gemini_model: Optional[str] = None,
     source_batch_size: int = SOURCE_BATCH_SIZE,
     max_source_videos: int = MAX_SOURCE_VIDEOS_PER_RUN,
 ) -> Dict[str, Any]:
@@ -808,6 +815,7 @@ def run_daily_autopilot(
     source_videos_processed = 0
     raw_candidates_total = 0
     source_idx = 0
+    current_selected: List[Dict[str, Any]] = []
 
     while source_idx < len(eligible_sources) and source_videos_processed < max_source_videos:
         batch = eligible_sources[source_idx : source_idx + source_batch_size]

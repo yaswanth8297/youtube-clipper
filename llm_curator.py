@@ -8,10 +8,13 @@ Evaluates candidates using the learned Channel Knowledge Base from @dr.donut_cli
 """
 
 import json
+import math
 import os
 import random
 import re
 import sys
+import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 from dotenv import load_dotenv
 from google import genai
@@ -40,6 +43,198 @@ FILLER_WORDS = {
     "hehe", "lol", "ah", "oh", "well", "and", "but", "or", "yep", "nope", "hello", "hi"
 }
 
+# ==============================================================================
+# Gemini model configuration
+# gemini-1.5-* (and 1.0) are shut down on the Gemini API and return
+# 404 NOT_FOUND on v1beta. Google GenAI SDK recommends gemini-2.5-flash
+# (GA, fast, efficient) for new projects. Override with GEMINI_MODEL.
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL_ENV = "GEMINI_MODEL"
+
+# Models known to be retired on the Gemini API. Rejected up-front so a stale
+# config can never silently degrade a whole run to heuristic scoring.
+RETIRED_GEMINI_MODEL_PATTERNS = (
+    r"^gemini-1\.0",
+    r"^gemini-1\.5",
+    r"^gemini-pro$",
+    r"^gemini-pro-vision$",
+)
+
+
+class GeminiModelConfigError(RuntimeError):
+    """Fatal Gemini configuration problem (unsupported model, invalid key, no access).
+
+    This is intentionally NOT caught by per-candidate fallbacks: a misconfigured
+    model must abort the run instead of silently scoring everything heuristically.
+    """
+
+
+class MalformedCandidateError(ValueError):
+    """Raised when a single candidate is structurally invalid and must be skipped."""
+
+
+def resolve_gemini_model(explicit: Optional[str] = None) -> str:
+    """Resolves the Gemini model from explicit arg -> GEMINI_MODEL env -> safe default."""
+    name = (explicit or os.environ.get(GEMINI_MODEL_ENV) or DEFAULT_GEMINI_MODEL).strip()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    if not name:
+        name = DEFAULT_GEMINI_MODEL
+    for pat in RETIRED_GEMINI_MODEL_PATTERNS:
+        if re.match(pat, name):
+            raise GeminiModelConfigError(
+                f"Gemini model '{name}' is retired on the Gemini API (returns 404 NOT_FOUND). "
+                f"Set {GEMINI_MODEL_ENV} to a supported model (default: {DEFAULT_GEMINI_MODEL})."
+            )
+    return name
+
+
+def _gemini_error_code(exc: BaseException) -> Optional[int]:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code
+    m = re.match(r"\s*(\d{3})\s", str(exc))
+    return int(m.group(1)) if m else None
+
+
+def is_fatal_gemini_error(exc: BaseException) -> bool:
+    """True for errors that will fail identically for every candidate (config/auth/model)."""
+    code = _gemini_error_code(exc)
+    msg = str(exc)
+    if code in (400, 401, 403, 404):
+        # 400 is only fatal for key problems; malformed-request 400s are per-candidate.
+        if code == 400 and not any(t in msg for t in ("API_KEY_INVALID", "API key not valid")):
+            return False
+        return True
+    return any(t in msg for t in ("NOT_FOUND", "is not found for API version", "PERMISSION_DENIED", "API_KEY_INVALID"))
+
+
+def list_generate_content_models(client: Any) -> List[str]:
+    """Lists models available to this key that support generateContent (best effort)."""
+    names: List[str] = []
+    try:
+        for m in client.models.list():
+            actions = getattr(m, "supported_actions", None) or []
+            if not actions or "generateContent" in actions:
+                names.append(str(getattr(m, "name", "")).replace("models/", ""))
+    except Exception:
+        pass
+    return names
+
+
+_VALIDATED_MODELS: Dict[Tuple[int, str], Dict[str, Any]] = {}
+
+
+def validate_gemini_model(
+    model_name: Optional[str] = None,
+    api_key: Optional[str] = None,
+    client: Any = None,
+    probe: bool = True,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Startup validation: confirms the configured model exists, supports generateContent,
+    and (optionally) answers a tiny probe request. Raises GeminiModelConfigError otherwise.
+    """
+    model = resolve_gemini_model(model_name)
+    key = get_gemini_api_key(api_key)
+    if client is None:
+        if not key:
+            raise GeminiModelConfigError("GEMINI_API_KEY is not configured; cannot validate Gemini model.")
+        client = genai.Client(api_key=key)
+
+    cache_key = (hash(key or id(client)), model)
+    if use_cache and cache_key in _VALIDATED_MODELS:
+        return _VALIDATED_MODELS[cache_key]
+
+    try:
+        info = client.models.get(model=model)
+    except Exception as e:
+        available = list_generate_content_models(client)
+        hint = f" Available generateContent models for this key: {available[:20]}" if available else ""
+        raise GeminiModelConfigError(f"Gemini model '{model}' failed validation: {e}.{hint}") from e
+
+    actions = list(getattr(info, "supported_actions", None) or [])
+    if actions and "generateContent" not in actions:
+        raise GeminiModelConfigError(
+            f"Gemini model '{model}' does not support generateContent (supported: {actions})."
+        )
+
+    if probe:
+        try:
+            client.models.generate_content(
+                model=model,
+                contents="Reply with the single word OK.",
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+        except Exception as e:
+            raise GeminiModelConfigError(f"Gemini model '{model}' probe request failed: {e}") from e
+
+    result = {
+        "model": model,
+        "display_name": getattr(info, "display_name", None),
+        "supported_actions": actions,
+        "probed": probe,
+    }
+    _VALIDATED_MODELS[cache_key] = result
+    return result
+
+
+def gemini_disabled_by_env() -> bool:
+    return os.environ.get("GEMINI_DISABLED", "").strip().lower() in ("1", "true", "yes")
+
+
+def gemini_required_by_env() -> bool:
+    return os.environ.get("GEMINI_REQUIRED", "").strip().lower() in ("1", "true", "yes")
+
+
+def _finite_float(value: Any, field: str) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise MalformedCandidateError(f"field '{field}' is not numeric ({value!r})")
+    if math.isnan(f) or math.isinf(f):
+        raise MalformedCandidateError(f"field '{field}' is not finite ({value!r})")
+    return f
+
+
+def normalize_candidate(cand: Any) -> Dict[str, Any]:
+    """Validates/coerces a single candidate. Raises MalformedCandidateError with an explicit reason."""
+    if not isinstance(cand, dict):
+        raise MalformedCandidateError(f"candidate is not a dict ({type(cand).__name__})")
+    if "clip_start" not in cand:
+        raise MalformedCandidateError("missing required field 'clip_start'")
+    start = _finite_float(cand.get("clip_start"), "clip_start")
+    if start < 0:
+        raise MalformedCandidateError(f"negative clip_start ({start})")
+    end = _finite_float(cand.get("clip_end", start + 25.0), "clip_end")
+    if end <= start:
+        raise MalformedCandidateError(f"clip_end ({end}) <= clip_start ({start})")
+
+    spikes_raw = cand.get("audio_spikes") or []
+    if isinstance(spikes_raw, (int, float)):
+        spikes_raw = [spikes_raw]
+    if not isinstance(spikes_raw, (list, tuple, set)):
+        spikes_raw = []
+    spikes: List[float] = []
+    for s in spikes_raw:
+        try:
+            fs = float(s)
+            if not (math.isnan(fs) or math.isinf(fs)):
+                spikes.append(fs)
+        except (TypeError, ValueError):
+            continue
+
+    try:
+        heat = float(cand.get("heatmap_value") or 0.0)
+        if math.isnan(heat) or math.isinf(heat):
+            heat = 0.0
+    except (TypeError, ValueError):
+        heat = 0.0
+
+    out = dict(cand)
+    out.update({"clip_start": start, "clip_end": end, "audio_spikes": sorted(spikes), "heatmap_value": heat})
+    return out
+
 
 def get_gemini_api_key(provided_key: Optional[str] = None) -> Optional[str]:
     """Resolves Gemini API key from explicit argument, .env, or environment variable."""
@@ -49,7 +244,7 @@ def get_gemini_api_key(provided_key: Optional[str] = None) -> Optional[str]:
         key = os.environ.get("GEMINI_API_KEY", "").strip() or None
 
     if key and key.startswith("gen-lang-client-"):
-        print(f"[LLM Curator] Notice: '{key}' is a Google Cloud Project ID rather than an AI Studio key.")
+        print("[LLM Curator] Notice: GEMINI_API_KEY looks like a Google Cloud Project ID rather than an AI Studio key.")
         return None
     return key
 
@@ -216,7 +411,7 @@ def evaluate_and_refine_candidates(
     candidates: List[Dict[str, Any]],
     api_key: Optional[str] = None,
     min_score: float = 75.0,  # 0-100 scale (>= 75 is high-potential)
-    model_name: str = "gemini-1.5-flash",
+    model_name: Optional[str] = None,
     top_k: int = 5,
 ) -> List[Dict[str, Any]]:
     """Evaluates candidate highlight moments against DrDonut channel benchmarks and ranks top viral clips."""
@@ -224,14 +419,29 @@ def evaluate_and_refine_candidates(
     default_tags = ["DrDonut", "Minecraft", "Lifesteal", "Shorts"]
     default_hashtags = "#DrDonut #Minecraft #Shorts"
 
+    resolved_model = resolve_gemini_model(model_name)
     key = get_gemini_api_key(api_key)
     gemini_client = genai.Client(api_key=key) if key else None
 
     # Handle legacy 0-10 scale if passed by older caller
     normalized_min_score = min_score * 10.0 if min_score <= 10.0 else min_score
 
+    # Model validation test: confirm model exists and is reachable
+    if gemini_client:
+        try:
+            validate_gemini_model(model_name=resolved_model, client=gemini_client, probe=True)
+        except Exception as e:
+            if is_fatal_gemini_error(e):
+                raise GeminiModelConfigError(
+                    f"Gemini startup model validation failed for '{resolved_model}': {e}. "
+                    "Cannot silently fall back to heuristic scoring."
+                ) from e
+            # Re-raise GeminiModelConfigError directly
+            if isinstance(e, GeminiModelConfigError):
+                raise
+
     print(f"\n[LLM Curator] Evaluating {len(candidates)} candidate(s) using "
-          f"{'Gemini (' + model_name + ')' if gemini_client else 'Empirical Knowledge Engine (Heuristic)'} "
+          f"{'Gemini (' + resolved_model + ')' if gemini_client else 'Empirical Knowledge Engine (Heuristic)'} "
           f"[Target: Top-{top_k}, Min Score: {normalized_min_score:.1f}/100]...")
 
     evaluated_candidates = []
@@ -280,8 +490,24 @@ def evaluate_and_refine_candidates(
     )
 
     for idx, cand in enumerate(candidates, start=1):
-        cand_start = float(cand.get("clip_start", 0.0))
-        cand_end = max(float(cand.get("clip_end", cand_start + 25.0)), cand_start + 28.0)
+        if not isinstance(cand, dict):
+            print(f"  * Candidate #{idx:02d} is malformed (not a dict): {cand!r}. Skipping.")
+            continue
+        try:
+            cand_start = _finite_float(cand.get("clip_start", 0.0), "clip_start")
+            cand_end = _finite_float(cand.get("clip_end", cand_start + 25.0), "clip_end")
+            if cand_start < 0:
+                raise MalformedCandidateError(f"negative clip_start ({cand_start})")
+            if cand_end <= cand_start:
+                raise MalformedCandidateError(f"clip_end ({cand_end}) <= clip_start ({cand_start})")
+            cand_end = max(cand_end, cand_start + 28.0)
+        except MalformedCandidateError as me:
+            print(f"  * Candidate #{idx:02d} is malformed ({me}). Skipping candidate.")
+            continue
+        except Exception as e:
+            print(f"  * Candidate #{idx:02d} validation error ({e}). Skipping candidate.")
+            continue
+
         audio_spikes = cand.get("audio_spikes", [])
 
         # Extract surrounding context
@@ -311,7 +537,7 @@ def evaluate_and_refine_candidates(
             )
             try:
                 response = gemini_client.models.generate_content(
-                    model=model_name,
+                    model=resolved_model,
                     contents=user_prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=system_prompt,
@@ -322,6 +548,11 @@ def evaluate_and_refine_candidates(
                 raw_json = (response.text or "").strip()
                 eval_result = json.loads(raw_json)
             except Exception as e:
+                if is_fatal_gemini_error(e):
+                    raise GeminiModelConfigError(
+                        f"Fatal Gemini error with model '{resolved_model}' during curation: {e}. "
+                        "Cannot silently fall back to heuristic scoring."
+                    ) from e
                 print(f"  * Candidate #{idx:02d}: Gemini evaluation error ({e}). Using empirical heuristic fallback.")
                 eval_result = None
 
