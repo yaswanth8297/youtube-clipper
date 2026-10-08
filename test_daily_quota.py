@@ -193,38 +193,25 @@ class TestDailyQuotaSystem(unittest.TestCase):
         val_result = mock_val
         self.assertFalse(val_result.is_valid)
 
-    # 11. source ingestion failure -> continue to next source
+    # 11. source ingestion failure -> stops cleanly without fallback, does not mark processed
     @patch("daily_autopilot.fetch_eligible_sources")
     @patch("daily_autopilot.run_pipeline")
-    def test_11_source_ingestion_failure_continues(self, mock_pipeline, mock_fetch):
+    def test_11_source_ingestion_failure_stops_without_fallback(self, mock_pipeline, mock_fetch):
         mock_fetch.return_value = [
             {"video_id": "fail_vid", "url": "https://youtube.com/watch?v=fail_vid", "title": "Failing Stream"},
             {"video_id": "good_vid", "url": "https://youtube.com/watch?v=good_vid", "title": "Good Stream"},
         ]
 
-        # First video raises exception (e.g. format unavailable), second succeeds
-        mock_pipeline.side_effect = [
-            RuntimeError("yt-dlp format not available"),
-            {
-                "candidates": [self._make_candidate("good_vid", 100.0, 85.0)],
-                "curated_candidates": [self._make_candidate("good_vid", 100.0, 85.0)],
-                "metadata": {"uploader": "DrDonut", "title": "Good Stream"},
-            },
-        ]
+        # First video raises exception (e.g. format unavailable)
+        mock_pipeline.side_effect = RuntimeError("yt-dlp format not available")
 
-        with patch("daily_autopilot.render_curated_short") as mock_render:
-            mock_val = MagicMock()
-            mock_val.is_valid = True
-            mock_val.to_dict.return_value = {"is_valid": True}
-            mock_render.return_value = "output/short.mp4"
-
-            res = run_daily_autopilot(
-                publish=False,
-                max_source_videos=2,
-                source_batch_size=2,
-            )
-            # Confirms good_vid was processed despite fail_vid error
-            self.assertEqual(res["source_videos_processed"], 1)
+        with patch("daily_autopilot.record_processed_id") as mock_record:
+            res = run_daily_autopilot(publish=True)
+            # Under single-source rule, failure must stop cleanly without fallback to second stream
+            self.assertEqual(res["status"], "source_failed")
+            self.assertEqual(res["source_video_id"], "fail_vid")
+            # Must NOT mark failing source as processed
+            mock_record.assert_not_called()
 
     # 12. upload failure -> continue safely
     def test_12_upload_failure_continues_safely(self):

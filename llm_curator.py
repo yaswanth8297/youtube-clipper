@@ -46,9 +46,9 @@ FILLER_WORDS = {
 # ==============================================================================
 # Gemini model configuration
 # gemini-1.5-* (and 1.0) are shut down on the Gemini API and return
-# 404 NOT_FOUND on v1beta. Google GenAI SDK recommends gemini-2.5-flash
-# (GA, fast, efficient) for new projects. Override with GEMINI_MODEL.
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+# 404 NOT_FOUND on v1beta. Google GenAI API recommends gemini-3.8-flash.
+# Override with GEMINI_MODEL environment variable.
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_MODEL_ENV = "GEMINI_MODEL"
 
 # Models known to be retired on the Gemini API. Rejected up-front so a stale
@@ -177,6 +177,58 @@ def validate_gemini_model(
     }
     _VALIDATED_MODELS[cache_key] = result
     return result
+
+
+def run_gemini_smoke_test(
+    model_name: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Minimal cheap Gemini smoke test BEFORE any full pipeline run.
+
+    Loads the configured Gemini API key, initializes Google GenAI client,
+    calls generate_content using gemini-3.8-flash (or configured GEMINI_MODEL),
+    sends a tiny prompt ('Reply with OK'), and verifies a valid text response is returned.
+    If 401/403/404 or configuration error occurs, raises GeminiModelConfigError to stop.
+    """
+    resolved_model = resolve_gemini_model(model_name)
+    key = get_gemini_api_key(api_key)
+    if not key:
+        raise GeminiModelConfigError(
+            f"GEMINI_API_KEY is not configured or invalid. Cannot perform Gemini smoke test for '{resolved_model}'."
+        )
+
+    print(f"\n[Gemini Smoke Test] Testing model '{resolved_model}' with a minimal probe request...")
+    try:
+        client = genai.Client(api_key=key)
+        # Validate model existence & capabilities
+        validate_gemini_model(model_name=resolved_model, client=client, probe=False)
+
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents="Reply with the single word OK.",
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+        text = (response.text or "").strip()
+        if not text:
+            raise GeminiModelConfigError(
+                f"Gemini smoke test failed: Model '{resolved_model}' returned an empty text response."
+            )
+
+        print(f"[Gemini Smoke Test] SUCCESS: Model '{resolved_model}' verified and responsive (Output: '{text}').\n")
+        return {
+            "success": True,
+            "model": resolved_model,
+            "response": text,
+        }
+    except Exception as e:
+        if isinstance(e, GeminiModelConfigError):
+            print(f"[Gemini Smoke Test] FAILED: {e}\n")
+            raise
+        print(f"[Gemini Smoke Test] FAILED for model '{resolved_model}': {e}\n")
+        raise GeminiModelConfigError(
+            f"Gemini smoke test failed for model '{resolved_model}': {e}. "
+            "Pipeline aborted to prevent expensive processing with an unavailable model."
+        ) from e
 
 
 def gemini_disabled_by_env() -> bool:

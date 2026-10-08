@@ -1,7 +1,15 @@
 name: Daily DrDonut Shorts Pipeline
 
 on:
+  schedule:
+    - cron: '0 12 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Manual dry run (do not publish)'
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
@@ -90,7 +98,7 @@ jobs:
           COOKIES_DATA: ${{ secrets.COOKIES_TXT }}
         run: |
           echo "GEMINI_API_KEY=$GEMINI_KEY" > .env
-          echo "GEMINI_MODEL=gemini-2.5-flash" >> .env
+          echo "GEMINI_MODEL=${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
           echo "$TOKEN_DATA" > token.json
           echo "$COOKIES_DATA" > cookies.txt
@@ -116,9 +124,16 @@ jobs:
           echo "=== yt-dlp-ejs package ==="
           python -m pip show yt-dlp-ejs
 
+      - name: Gemini Pre-flight Smoke Test
+        env:
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+        run: |
+          echo "=== Running Gemini Pre-flight Smoke Test ==="
+          python -u gemini_smoke_test.py
+
       - name: Run Daily Autopilot Pipeline
         env:
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
         run: |
           echo "=== Python version ==="
           python --version
@@ -127,7 +142,13 @@ jobs:
           python -u -c "import daily_autopilot; print('daily_autopilot import: OK')"
           
           echo "=== Starting pipeline ==="
-          python daily_autopilot.py --check-now --no-publish
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            echo "Running in manual dry-run mode (--no-publish)"
+            python daily_autopilot.py --check-now --no-publish
+          else
+            echo "Running in PRODUCTION publishing mode"
+            python daily_autopilot.py --check-now
+          fi
 
       - name: Commit Processed Stream & Learning State
         if: success()

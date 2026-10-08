@@ -154,5 +154,45 @@ class TestLLMCurator(unittest.TestCase):
         snapped = snap_to_hook_onset(50.0, transcript_with_fillers)
         # Should skip ALL leading filler words and snap strictly to "don't" at 55.0s
         self.assertEqual(snapped, 55.0)
+
+    def test_run_gemini_smoke_test_success(self):
+        from llm_curator import run_gemini_smoke_test
+        from unittest.mock import MagicMock, patch
+
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.text = "OK"
+        mock_client.models.generate_content.return_value = mock_response
+
+        with patch("llm_curator.get_gemini_api_key", return_value="valid_api_key"):
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                with patch("llm_curator.validate_gemini_model"):
+                    result = run_gemini_smoke_test(model_name="gemini-3.8-flash")
+                    self.assertTrue(result["success"])
+                    self.assertEqual(result["model"], "gemini-3.8-flash")
+                    self.assertEqual(result["response"], "OK")
+
+    def test_run_gemini_smoke_test_404_or_fatal_failure_raises(self):
+        from llm_curator import run_gemini_smoke_test, GeminiModelConfigError
+        from unittest.mock import MagicMock, patch
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = Exception("404 NOT_FOUND")
+
+        with patch("llm_curator.get_gemini_api_key", return_value="valid_api_key"):
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                with patch("llm_curator.validate_gemini_model"):
+                    with self.assertRaises(GeminiModelConfigError):
+                        run_gemini_smoke_test(model_name="gemini-3.8-flash")
+
+    def test_run_gemini_smoke_test_no_key_raises(self):
+        from llm_curator import run_gemini_smoke_test, GeminiModelConfigError
+        from unittest.mock import patch
+
+        with patch("llm_curator.get_gemini_api_key", return_value=None):
+            with self.assertRaises(GeminiModelConfigError):
+                run_gemini_smoke_test(model_name="gemini-3.8-flash")
+
+
 if __name__ == "__main__":
     unittest.main()

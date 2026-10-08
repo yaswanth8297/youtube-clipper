@@ -775,10 +775,8 @@ def generate_event_aware_titles(
     model_name: Optional[str] = None,
     used_titles: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], Dict[str, str]]:
-    """Executes the complete event-aware title pipeline with semantic verification and anti-contamination."""
-    active_model = (model_name or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
-    if active_model.startswith("models/"):
-        active_model = active_model[len("models/"):]
+    from llm_curator import resolve_gemini_model
+    active_model = resolve_gemini_model(model_name)
     event_data = build_event_summary_from_content(
         transcript_text=transcript_text,
         stream_title=stream_title,

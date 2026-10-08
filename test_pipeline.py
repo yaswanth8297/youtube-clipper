@@ -23,6 +23,7 @@ from video_formatter import (
     WebcamInfo,
 )
 from llm_curator import (
+    DEFAULT_GEMINI_MODEL,
     evaluate_and_refine_candidates,
     get_gemini_api_key,
     resolve_gemini_model,
@@ -598,7 +599,7 @@ def run_pipeline(
         print("  No highlight candidates found with current thresholds.")
         return {}
 
-    target_eval_count = min(len(all_candidates), 30)
+    target_eval_count = min(len(all_candidates), 20)
 
     dual_cands = [c for c in all_candidates if c.get("type") == "DUAL_SIGNAL"]
     heatmap_cands = [c for c in all_candidates if c.get("type") == "HEATMAP_ONLY"]
@@ -850,6 +851,7 @@ def run_pipeline(
         "heatmap_peaks": heatmap_peaks,
         "audio_peaks": audio_peaks,
         "candidates": all_candidates,
+        "candidates_to_evaluate": candidates_to_evaluate,
         "curated_candidates": curated_candidates,
         "rendered_shorts": rendered_shorts,
         "rendered_items": rendered_items,
@@ -869,7 +871,7 @@ def main():
     parser.add_argument("--skip-intro", type=float, default=180.0, help="Seconds to ignore at start for lobby suppression (default: 180.0)")
     parser.add_argument("--max-shorts", type=int, default=5, help="Maximum number of approved Shorts to render (default: 5)")
     parser.add_argument("--api-key", type=str, default=None, help="Google Gemini API key")
-    parser.add_argument("--model", type=str, default=None, help="Gemini model for curation (default: GEMINI_MODEL env or gemini-2.5-flash)")
+    parser.add_argument("--model", type=str, default=None, help=f"Gemini model for curation (default: GEMINI_MODEL env or {DEFAULT_GEMINI_MODEL})")
     parser.add_argument("--min-score", type=float, default=7.5, help="Minimum viral score threshold for LLM approval (default: 7.5)")
     parser.add_argument("--layout", type=str, choices=["split", "blur"], default="split", help="Visual format layout (default: split)")
     parser.add_argument("--blur-aspect", type=str, default="16:9", help="Aspect ratio for blur layout (default: 16:9)")

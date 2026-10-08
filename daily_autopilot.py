@@ -29,9 +29,16 @@ if hasattr(sys.stderr, "reconfigure"):
 import requests
 import yt_dlp  # type: ignore
 
-from test_pipeline import cleanup_downloads_dir, run_pipeline, render_curated_short
+from test_pipeline import cleanup_downloads_dir, run_pipeline, render_curated_short, format_timestamp
 from ingestion import get_configured_ingestion
 from feedback_loop import sync_channel_learning_loop
+from llm_curator import (
+    DEFAULT_GEMINI_MODEL,
+    GeminiModelConfigError,
+    get_gemini_api_key,
+    resolve_gemini_model,
+    run_gemini_smoke_test,
+)
 
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
@@ -40,12 +47,12 @@ PROCESSED_FILE = "processed_videos.txt"
 LEGACY_JSON_FILE = "processed_videos.json"
 COOKIE_FILE = "cookies.txt"
 
-# Daily 3-5 Shorts Quota Configuration
+# Daily 3-5 Shorts Quota Configuration (Single-Source Architecture)
 DAILY_MIN_UPLOADS = 3
 DAILY_TARGET_UPLOADS = 5
 DAILY_MAX_UPLOADS = 5
-SOURCE_BATCH_SIZE = 3
-MAX_SOURCE_VIDEOS_PER_RUN = 10
+SOURCE_BATCH_SIZE = 1
+MAX_SOURCE_VIDEOS_PER_RUN = 1
 
 TIER_A_THRESHOLD = 80.0
 TIER_B_THRESHOLD = 75.0
@@ -736,8 +743,57 @@ def fetch_eligible_sources(
     return eligible
 
 
+def print_drdonut_daily_report(
+    source_title: str,
+    source_duration: float,
+    candidates_discovered: int,
+    candidates_sent: int,
+    tier_a_count: int,
+    tier_b_count: int,
+    selected_count: int,
+    rendered_count: int,
+    uploaded_count: int,
+    failed_count: int,
+    total_time_str: str,
+    timings: Optional[Dict[str, float]] = None,
+    report_items: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Prints the DRDONUT DAILY REPORT format specified in Section 14."""
+    print("\n" + "=" * 40)
+    print("DRDONUT DAILY REPORT")
+    print("=" * 40 + "\n")
+    print(f"SOURCE:\n{source_title}\n")
+    print(f"SOURCE DURATION:\n{format_timestamp(source_duration)} ({source_duration:.0f}s)\n")
+    print(f"CANDIDATES DISCOVERED:\n{candidates_discovered}\n")
+    print(f"CANDIDATES SENT TO GEMINI:\n{candidates_sent}\n")
+    print(f"TIER A:\n{tier_a_count}\n")
+    print(f"TIER B:\n{tier_b_count}\n")
+    print(f"SELECTED:\n{selected_count}\n")
+    print(f"RENDERED:\n{rendered_count}\n")
+    print(f"UPLOADED:\n{uploaded_count}\n")
+    print(f"FAILED:\n{failed_count}\n")
+    print(f"TOTAL TIME:\n{total_time_str}\n")
+    print("=" * 40)
+    if report_items:
+        print("\nSHORTS BREAKDOWN:")
+        for it in report_items:
+            print(f"  * #{it.get('rank')}: Score={it.get('score')} ({it.get('tier')}) | Standalone={it.get('standalone_score')} | "
+                  f"Timestamp={it.get('timestamp')} ({it.get('duration')})")
+            print(f"    Title  : {it.get('title')}")
+            print(f"    Status : {it.get('upload_status')} | Video ID: {it.get('youtube_video_id')}")
+    if timings:
+        print("\nTIMING TELEMETRY:")
+        print(f"  - discovery        : {timings.get('discovery', 0.0):.2f}s")
+        print(f"  - audio analysis   : {timings.get('audio_analysis', 0.0):.2f}s")
+        print(f"  - transcription    : {timings.get('transcription', 0.0):.2f}s")
+        print(f"  - Gemini           : {timings.get('gemini', 0.0):.2f}s")
+        print(f"  - rendering        : {timings.get('rendering', 0.0):.2f}s")
+        print(f"  - uploading        : {timings.get('uploading', 0.0):.2f}s")
+        print(f"  - total runtime    : {total_time_str}\n")
+
+
 # ==============================================================================
-# 5. End-to-End Autopilot Execution (Multi-Source Daily Quota)
+# 5. End-to-End Autopilot Execution (Single-Source Daily Workflow)
 # ==============================================================================
 
 def run_daily_autopilot(
@@ -758,12 +814,32 @@ def run_daily_autopilot(
     keep_output: bool = False,
     gemini_api_key: Optional[str] = None,
     gemini_model: Optional[str] = None,
-    source_batch_size: int = SOURCE_BATCH_SIZE,
-    max_source_videos: int = MAX_SOURCE_VIDEOS_PER_RUN,
+    source_batch_size: int = 1,
+    max_source_videos: int = 1,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Executes the daily automated highlight clipping and publishing pipeline with the multi-source quota system."""
-    processed_ids = load_processed_ids(txt_file=state_file)
+    """Executes the daily automated highlight clipping and publishing pipeline for ONE stream per day.
 
+    Architecture Rule:
+      - Selects exactly ONE eligible DrDonut stream.
+      - Finds the best 3-5 Shorts from that one stream.
+      - Renders and incrementally uploads approved clips.
+      - Marks that one stream as processed in processed_videos.txt.
+      - Prints the DRDONUT DAILY REPORT and stops.
+    """
+    t_start = time.time()
+
+    # Step 0: Cheap Gemini Pre-Flight Smoke Test
+    resolved_model = resolve_gemini_model(gemini_model)
+    effective_key = get_gemini_api_key(gemini_api_key)
+    if effective_key:
+        try:
+            run_gemini_smoke_test(model_name=resolved_model, api_key=effective_key)
+        except GeminiModelConfigError as e:
+            print(f"[Autopilot FATAL] Gemini pre-flight smoke test failed: {e}")
+            raise
+
+    processed_ids = load_processed_ids(txt_file=state_file)
     eligible_sources: List[Dict[str, str]] = []
 
     if youtube_url:
@@ -774,11 +850,17 @@ def run_daily_autopilot(
                 "status": "already_processed",
                 "reason": f"Video {target_vid_id} already recorded in {state_file}",
                 "published_shorts": [],
+                "source_videos_processed": 0,
             }
         ready, reason = is_video_ready_for_clipping(youtube_url, min_duration=min_duration, max_age_days=0)
         if not ready:
             print(f"[Autopilot] Target video {youtube_url} not eligible: {reason}")
-            return {"status": "not_ready", "reason": reason, "published_shorts": []}
+            return {
+                "status": "not_ready",
+                "reason": reason,
+                "published_shorts": [],
+                "source_videos_processed": 0,
+            }
         eligible_sources = [{
             "video_id": target_vid_id or "manual_video",
             "url": youtube_url,
@@ -796,14 +878,23 @@ def run_daily_autopilot(
 
     if not eligible_sources:
         print(f"[Autopilot] All candidate streams within {backlog_days}-day backlog have already been processed or did not meet criteria. Nothing to do.")
-        return {"status": "all_processed", "published_shorts": []}
+        return {
+            "status": "all_processed",
+            "published_shorts": [],
+            "source_videos_processed": 0,
+        }
+
+    # RULE 1: Select exactly ONE newest source
+    selected_source = eligible_sources[0]
+    src_id = selected_source["video_id"]
+    src_url = selected_source["url"]
+    src_title = selected_source.get("title", "")
 
     print("\n" + "=" * 80)
-    print("  DRDONUT DAILY AUTOPILOT PIPELINE (3-5 SHORTS DAILY QUOTA)")
+    print("  DRDONUT DAILY AUTOPILOT PIPELINE (SINGLE-SOURCE 3-5 SHORTS)")
     print("=" * 80)
-    print(f"  * Eligible Sources   : {len(eligible_sources)} stream(s)/video(s) found")
-    print(f"  * Batch Size         : {source_batch_size} source(s) per batch")
-    print(f"  * Max Source Budget  : {max_source_videos} source(s) max per run")
+    print(f"  * Selected Source    : {src_id} ('{src_title}')")
+    print(f"  * Source URL         : {src_url}")
     print(f"  * Daily Quota Goal   : Target {DAILY_TARGET_UPLOADS} (Min {DAILY_MIN_UPLOADS}, Max {DAILY_MAX_UPLOADS})")
     print(f"  * Framing Layout     : {layout.upper()}")
     print(f"  * YouTube Upload     : {'ENABLED (' + privacy.upper() + ')' if publish else 'DISABLED (DRY-RUN)'}")
@@ -811,99 +902,96 @@ def run_daily_autopilot(
     print(f"  * State File         : {os.path.abspath(state_file)}")
     print("=" * 80 + "\n")
 
-    daily_candidate_pool: List[Dict[str, Any]] = []
-    source_videos_processed = 0
-    raw_candidates_total = 0
-    source_idx = 0
-    current_selected: List[Dict[str, Any]] = []
+    # RULE 2: Process ONLY that source. Do not move to a second source.
+    print(f"[Autopilot] Processing selected source stream: {src_id} ('{src_title}')...")
+    try:
+        pipeline_result = run_pipeline(
+            youtube_url=src_url,
+            max_shorts=20,
+            min_viral_score=75.0,
+            layout=layout,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+            render_shorts=False,
+            publish=False,
+            privacy_status=privacy,
+            keep_temp=False,
+        )
+    except Exception as e:
+        print("\n[Autopilot] Source processing failed:")
+        print(f"Video ID: {src_id}")
+        print(f"Reason: {e}\n")
+        # Under Section 12: Do not mark it processed, do not process another stream
+        return {
+            "status": "source_failed",
+            "reason": str(e),
+            "source_video_id": src_id,
+            "source_videos_processed": 0,
+            "published_shorts": [],
+        }
 
-    while source_idx < len(eligible_sources) and source_videos_processed < max_source_videos:
-        batch = eligible_sources[source_idx : source_idx + source_batch_size]
-        source_idx += len(batch)
+    if not pipeline_result:
+        print(f"\n[Autopilot] Candidate discovery produced 0 candidates for {src_id}. Stopping.")
+        return {
+            "status": "zero_candidates",
+            "source_video_id": src_id,
+            "source_videos_processed": 0,
+            "published_shorts": [],
+        }
 
-        for source in batch:
-            if source_videos_processed >= max_source_videos:
-                break
+    pipe_timings = pipeline_result.get("timings", {})
+    metadata = pipeline_result.get("metadata", {})
+    duration = float(metadata.get("duration") or 0.0)
+    raw_cands = pipeline_result.get("candidates", [])
+    candidates_sent = pipeline_result.get("candidates_to_evaluate", raw_cands)
+    curated_cands = pipeline_result.get("curated_candidates", [])
 
-            src_id = source["video_id"]
-            src_url = source["url"]
-            src_title = source.get("title", "")
+    for c in curated_cands:
+        c["source_video_id"] = src_id
+        c["source_url"] = src_url
+        c["source_title"] = src_title
+        c["uploader"] = metadata.get("uploader", "DrDonut")
 
-            print(f"\n[Autopilot Batch] Processing source video {source_videos_processed + 1}/{min(len(eligible_sources), max_source_videos)}: {src_id} ('{src_title}')")
-            try:
-                pipeline_result = run_pipeline(
-                    youtube_url=src_url,
-                    max_shorts=20,
-                    min_viral_score=75.0,
-                    layout=layout,
-                    gemini_api_key=gemini_api_key,
-                    gemini_model=gemini_model,
-                    render_shorts=False,
-                    publish=False,
-                    privacy_status=privacy,
-                    keep_temp=False,
-                )
-                source_videos_processed += 1
-                raw_cands = pipeline_result.get("candidates", [])
-                raw_candidates_total += len(raw_cands)
-                curated_cands = pipeline_result.get("curated_candidates", [])
-
-                for c in curated_cands:
-                    c_data = dict(c)
-                    c_data["source_video_id"] = src_id
-                    c_data["source_url"] = src_url
-                    c_data["source_title"] = src_title
-                    c_data["uploader"] = pipeline_result.get("metadata", {}).get("uploader", "DrDonut")
-                    daily_candidate_pool.append(c_data)
-
-            except Exception as e:
-                # Failure handling (Section 15): Log and continue to next source
-                print("\nSource failed:")
-                print(f"Video ID: {src_id}")
-                print(f"Reason: {e}\n")
-                continue
-
-            # Check if quota target reached in candidate pool
-            current_selected, _ = select_daily_quota_candidates(
-                daily_candidate_pool,
-                min_uploads=DAILY_MIN_UPLOADS,
-                target_uploads=DAILY_TARGET_UPLOADS,
-                max_uploads=DAILY_MAX_UPLOADS,
-            )
-            if len(current_selected) >= DAILY_TARGET_UPLOADS:
-                print(f"\n[Autopilot] Daily quota target of {DAILY_TARGET_UPLOADS} qualifying clips reached across {source_videos_processed} source(s). Concluding source discovery.\n")
-                break
-
-        if len(current_selected) >= DAILY_TARGET_UPLOADS:
-            break
-
-    # Final Daily Quota Selection & Global Ranking
+    # Select candidates for this single stream (Target: 3-5, Min: 3 when available, Max: 5)
     final_selected, stats = select_daily_quota_candidates(
-        daily_candidate_pool,
+        curated_cands,
         min_uploads=DAILY_MIN_UPLOADS,
         target_uploads=DAILY_TARGET_UPLOADS,
         max_uploads=DAILY_MAX_UPLOADS,
     )
 
-    print(f"\n[Autopilot Global Ranking] Evaluated {len(daily_candidate_pool)} total candidates from {source_videos_processed} stream(s).")
-    print(f"[Autopilot Global Ranking] Selected top {len(final_selected)} Shorts (Target: {DAILY_TARGET_UPLOADS}, Max: {DAILY_MAX_UPLOADS}):")
-    for item in final_selected:
-        print(f"  #{item['global_rank']} | Score: {item['viral_score']}/100 | Tier: {item['tier']} | "
-              f"[{item['refined_start']:.1f}s -> {item['refined_end']:.1f}s] ({item['duration']:.1f}s) | "
-              f"Source: {item['source_video_id']} | '{item['title']}'")
+    if len(final_selected) < DAILY_MIN_UPLOADS:
+        if len(final_selected) > 0:
+            print(f"\n[Autopilot] Only {len(final_selected)} qualifying Shorts found in today's stream.")
+        else:
+            print("\n[Autopilot] 0 qualifying Shorts found in today's stream. No weak clips will be manufactured.")
 
-    # Visual Validation & Rendering
+    # Incremental Rendering & Publishing
     rendered_approved_items: List[Dict[str, Any]] = []
-    selected_keys = set()
+    published_shorts: List[Dict[str, Any]] = []
+    report_items: List[Dict[str, Any]] = []
+    rendered_count = 0
+    uploaded_count = 0
+    failed_count = 0
+    t_rendering_total = 0.0
+    t_upload_total = 0.0
+
+    publisher = None
+    if publish and final_selected:
+        try:
+            from publisher import YouTubePublisher
+            client_secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
+            token_file = "token.json" if os.path.exists("token.json") else "token.pickle"
+            publisher = YouTubePublisher(client_secrets_file=client_secrets_file, token_file=token_file)
+        except Exception as e:
+            print(f"[Autopilot] Notice: Publisher initialization failed: {e}")
 
     for idx, candidate in enumerate(final_selected, start=1):
-        cand_key = f"{candidate.get('source_video_id')}_{candidate.get('clip_start')}"
-        selected_keys.add(cand_key)
-
         print(f"\n[Autopilot Rendering] Rendering Short {idx}/{len(final_selected)}: "
               f"Score: {candidate.get('viral_score')}/100 | Tier: {candidate.get('tier')} | "
               f"[{candidate.get('refined_start', 0.0):.1f}s -> {candidate.get('refined_end', 0.0):.1f}s] | "
               f"'{candidate.get('title')}'")
+        t_r0 = time.time()
         try:
             short_path = render_curated_short(
                 youtube_url=candidate["source_url"],
@@ -916,208 +1004,172 @@ def run_daily_autopilot(
                 keep_temp=False,
                 font_size=40,
             )
-            val_result = candidate.get("validation_result")
-            val_dict = val_result.to_dict() if val_result else {}
-            if val_result and not val_result.is_valid:
-                print(f"[Autopilot Quality Gate] Short #{idx} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
-                continue
-
-            rendered_approved_items.append({
-                "path": short_path,
-                "clip": candidate,
-                "validation": val_dict,
-                "clip_index": idx,
-            })
+            t_rendering_total += (time.time() - t_r0)
         except Exception as e:
             print(f"[Autopilot Rendering] Error rendering candidate #{idx}: {e}")
+            failed_count += 1
             continue
 
-    # Backfill if any rendered candidate failed visual validation and more eligible pool candidates exist
-    if len(rendered_approved_items) < len(final_selected):
-        remaining_pool = [
-            c for c in daily_candidate_pool
-            if f"{c.get('source_video_id')}_{c.get('clip_start')}" not in selected_keys
-        ]
-        backfill_candidates, _ = select_daily_quota_candidates(
-            remaining_pool,
-            min_uploads=1,
-            target_uploads=DAILY_MAX_UPLOADS - len(rendered_approved_items),
-            max_uploads=DAILY_MAX_UPLOADS - len(rendered_approved_items),
-        )
-        for bf_cand in backfill_candidates:
-            if len(rendered_approved_items) >= DAILY_MAX_UPLOADS:
-                break
-            idx = len(rendered_approved_items) + 1
-            print(f"\n[Autopilot Backfill Rendering] Rendering replacement Short #{idx}: "
-                  f"Score: {bf_cand.get('viral_score')} | Tier: {bf_cand.get('tier')} | '{bf_cand.get('title')}'")
-            try:
-                short_path = render_curated_short(
-                    youtube_url=bf_cand["source_url"],
-                    video_id=bf_cand["source_video_id"],
-                    curated_clip=bf_cand,
-                    clip_index=idx,
-                    output_dir=output_dir,
-                    layout=layout,
-                    blur_aspect="16:9",
-                    keep_temp=False,
-                    font_size=40,
-                )
-                val_result = bf_cand.get("validation_result")
-                val_dict = val_result.to_dict() if val_result else {}
-                if val_result and not val_result.is_valid:
-                    print(f"[Autopilot Quality Gate] Backfill Short #{idx} FAILED visual validation. Skipping.")
-                    continue
-                rendered_approved_items.append({
-                    "path": short_path,
-                    "clip": bf_cand,
-                    "validation": val_dict,
-                    "clip_index": idx,
+        val_result = candidate.get("validation_result")
+        val_dict = val_result.to_dict() if val_result else {}
+        if val_result and not val_result.is_valid:
+            print(f"[Autopilot Quality Gate] Short #{idx} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
+            failed_count += 1
+            continue
+
+        rendered_count += 1
+        rendered_approved_items.append({
+            "path": short_path,
+            "clip": candidate,
+            "validation": val_dict,
+            "clip_index": idx,
+        })
+
+        # Section 8: INCREMENTAL UPLOAD - publish immediately once validated
+        if publish:
+            if not publisher:
+                print(f"[Autopilot Publishing] Error: Publisher is not initialized. Cannot upload Short #{idx}.")
+                failed_count += 1
+                report_items.append({
+                    "rank": idx,
+                    "score": candidate.get("viral_score"),
+                    "tier": candidate.get("tier"),
+                    "source_video": src_id,
+                    "timestamp": f"{candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s",
+                    "duration": f"{candidate.get('duration', 0.0):.1f}s",
+                    "standalone_score": candidate.get("standalone_score", 8.0),
+                    "title": candidate.get("title"),
+                    "upload_status": "FAILED (Publisher not initialized)",
+                    "youtube_video_id": "N/A",
                 })
-            except Exception as e:
-                print(f"[Autopilot Backfill] Error rendering backfill: {e}")
-                continue
-
-    # Automated YouTube Publishing (Phase 4)
-    published_shorts = []
-    report_items = []
-    successful_sources: Set[Tuple[str, str]] = set()
-
-    if publish and rendered_approved_items:
-        print(f"\n[Autopilot Publishing] Publishing {len(rendered_approved_items)} approved Short(s) to YouTube...")
-        try:
-            from publisher import YouTubePublisher
-
-            client_secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
-            token_file = "token.json" if os.path.exists("token.json") else "token.pickle"
-
-            publisher = YouTubePublisher(
-                client_secrets_file=client_secrets_file,
-                token_file=token_file,
-            )
-
-            for rank, item in enumerate(rendered_approved_items, start=1):
-                path = item["path"]
-                clip_data = item["clip"]
-                meta = clip_data.get("metadata") or {
-                    "title": clip_data.get("title", f"DrDonut Highlight #{rank} 🔥"),
-                    "description": clip_data.get("description", "DrDonut with a crazy stream play! Subscribe for daily clips! 🚀"),
-                    "tags": clip_data.get("tags") or ["DrDonut", "Minecraft", "LifestealSMP", "Shorts"],
-                    "hashtags": clip_data.get("hashtags") or "#DrDonut #Minecraft #Shorts",
+            else:
+                meta = candidate.get("metadata") or {
+                    "title": candidate.get("title", f"DrDonut Highlight #{idx} 🔥"),
+                    "description": candidate.get("description", "DrDonut with a crazy stream play! Subscribe for daily clips! 🚀"),
+                    "tags": candidate.get("tags") or ["DrDonut", "Minecraft", "LifestealSMP", "Shorts"],
+                    "hashtags": candidate.get("hashtags") or "#DrDonut #Minecraft #Shorts",
                 }
-
-                cd = upload_cooldown if rank > 1 else 0
+                cd = upload_cooldown if uploaded_count > 0 else 0
                 try:
+                    t_u0 = time.time()
                     pub_res = publisher.upload_short(
-                        video_path=path,
+                        video_path=short_path,
                         metadata=meta,
                         category_id="20",
                         privacy_status=privacy,
                         cooldown_seconds=cd,
                     )
+                    t_upload_total += (time.time() - t_u0)
                     published_shorts.append(pub_res)
-                    src_id = clip_data.get("source_video_id")
-                    if src_id:
-                        successful_sources.add((src_id, clip_data.get("source_title", "")))
-
+                    uploaded_count += 1
                     report_items.append({
-                        "rank": rank,
-                        "score": clip_data.get("viral_score"),
-                        "tier": clip_data.get("tier"),
-                        "source_video": src_id or "N/A",
-                        "timestamp": f"{clip_data.get('refined_start', 0.0):.1f}s - {clip_data.get('refined_end', 0.0):.1f}s",
-                        "duration": f"{clip_data.get('duration', 0.0):.1f}s",
-                        "standalone_score": clip_data.get("standalone_score", 8.0),
+                        "rank": idx,
+                        "score": candidate.get("viral_score"),
+                        "tier": candidate.get("tier"),
+                        "source_video": src_id,
+                        "timestamp": f"{candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s",
+                        "duration": f"{candidate.get('duration', 0.0):.1f}s",
+                        "standalone_score": candidate.get("standalone_score", 8.0),
                         "title": meta.get("title"),
                         "upload_status": "SUCCESS",
                         "youtube_video_id": pub_res.get("video_id", "N/A"),
                     })
+                    print(f"[Autopilot Publishing] Short #{idx} uploaded successfully: {pub_res.get('shorts_url', pub_res.get('url'))}")
                 except Exception as e:
-                    # Failure handling (Section 15): If upload fails for one candidate, continue to next
-                    print(f"[Autopilot] Upload error for Short #{rank} ('{meta['title']}'): {e}")
+                    print(f"[Autopilot] Upload error for Short #{idx} ('{meta['title']}'): {e}")
+                    failed_count += 1
                     report_items.append({
-                        "rank": rank,
-                        "score": clip_data.get("viral_score"),
-                        "tier": clip_data.get("tier"),
-                        "source_video": clip_data.get("source_video_id", "N/A"),
-                        "timestamp": f"{clip_data.get('refined_start', 0.0):.1f}s - {clip_data.get('refined_end', 0.0):.1f}s",
-                        "duration": f"{clip_data.get('duration', 0.0):.1f}s",
-                        "standalone_score": clip_data.get("standalone_score", 8.0),
+                        "rank": idx,
+                        "score": candidate.get("viral_score"),
+                        "tier": candidate.get("tier"),
+                        "source_video": src_id,
+                        "timestamp": f"{candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s",
+                        "duration": f"{candidate.get('duration', 0.0):.1f}s",
+                        "standalone_score": candidate.get("standalone_score", 8.0),
                         "title": meta.get("title"),
                         "upload_status": f"FAILED ({e})",
                         "youtube_video_id": "N/A",
                     })
-                    continue
-        except Exception as e:
-            print(f"[Autopilot] Publishing sequence failure: {e}")
-    else:
-        # Dry-run mode: do not publish to YouTube
-        for rank, item in enumerate(rendered_approved_items, start=1):
-            clip_data = item["clip"]
+        else:
+            # Dry-run mode
             report_items.append({
-                "rank": rank,
-                "score": clip_data.get("viral_score"),
-                "tier": clip_data.get("tier"),
-                "source_video": clip_data.get("source_video_id", "N/A"),
-                "timestamp": f"{clip_data.get('refined_start', 0.0):.1f}s - {clip_data.get('refined_end', 0.0):.1f}s",
-                "duration": f"{clip_data.get('duration', 0.0):.1f}s",
-                "standalone_score": clip_data.get("standalone_score", 8.0),
-                "title": clip_data.get("title"),
+                "rank": idx,
+                "score": candidate.get("viral_score"),
+                "tier": candidate.get("tier"),
+                "source_video": src_id,
+                "timestamp": f"{candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s",
+                "duration": f"{candidate.get('duration', 0.0):.1f}s",
+                "standalone_score": candidate.get("standalone_score", 8.0),
+                "title": candidate.get("title"),
                 "upload_status": "DRY_RUN_APPROVED",
                 "youtube_video_id": "DRY_RUN",
             })
 
-    # Persistent State Management (Section 16)
-    if publish and successful_sources:
-        for vid_id, vid_title in successful_sources:
-            record_processed_id(vid_id, title=vid_title, txt_file=state_file)
-    elif not publish:
-        print(f"[Autopilot] Notice: Running in --no-publish mode. State file '{state_file}' will NOT be modified.")
+    # Section 10: SOURCE COMPLETION
+    # Mark the single stream processed
+    if publish:
+        record_processed_id(src_id, title=src_title, txt_file=state_file)
+        if published_shorts:
+            try:
+                sync_channel_learning_loop()
+            except Exception as e:
+                print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
+    else:
+        print(f"[Autopilot] Notice: Running in dry-run mode (publish=False). State file '{state_file}' will NOT be modified.")
 
-    # Storage Cleanup
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
 
-    # Learning Feedback Loop
-    if publish and published_shorts:
-        try:
-            sync_channel_learning_loop()
-        except Exception as e:
-            print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
-    else:
-        print("[Autopilot] Notice: Learning database sync skipped in --no-publish mode.")
+    # Telemetry and Daily Report
+    total_time_sec = time.time() - t_start
+    m, s = divmod(int(total_time_sec), 60)
+    total_time_str = f"{m}m {s}s ({total_time_sec:.1f}s)"
 
-    # Daily Quota Report (Section 13)
-    effective_count = len(published_shorts) if publish else len(rendered_approved_items)
-    quota_status_text = compute_quota_status_string(
-        count=effective_count,
-        target=DAILY_TARGET_UPLOADS,
-        minimum=DAILY_MIN_UPLOADS,
-    )
+    telemetry_timings = {
+        "discovery": pipe_timings.get("metadata_time", 0.0) + pipe_timings.get("heatmap_time", 0.0),
+        "audio_analysis": pipe_timings.get("audio_download_time", 0.0) + pipe_timings.get("audio_analysis_time", 0.0),
+        "transcription": pipe_timings.get("transcription_time", 0.0),
+        "gemini": pipe_timings.get("llm_ranking_time", 0.0),
+        "rendering": round(t_rendering_total, 2),
+        "uploading": round(t_upload_total, 2),
+        "total": round(total_time_sec, 2),
+    }
 
-    print_daily_quota_report(
-        target=DAILY_TARGET_UPLOADS,
-        minimum=DAILY_MIN_UPLOADS,
-        maximum=DAILY_MAX_UPLOADS,
-        source_videos_processed=source_videos_processed,
-        raw_candidates_count=stats["raw_candidates_count"],
-        candidates_ge_75_count=stats["candidates_ge_75_count"],
-        candidates_ge_80_count=stats["candidates_ge_80_count"],
-        tier_a_count=stats["tier_a_count"],
-        tier_b_count=stats["tier_b_count"],
-        final_selected_count=len(rendered_approved_items),
-        uploaded_count=len(published_shorts) if publish else 0,
-        remaining_eligible_count=stats["remaining_eligible_count"],
-        quota_status=quota_status_text,
-        uploaded_shorts=report_items,
+    effective_uploads = len(published_shorts) if publish else 0
+
+    print_drdonut_daily_report(
+        source_title=f"{src_id} ({src_title})" if src_title else src_id,
+        source_duration=duration,
+        candidates_discovered=len(raw_cands),
+        candidates_sent=len(candidates_sent),
+        tier_a_count=stats.get("tier_a_count", 0),
+        tier_b_count=stats.get("tier_b_count", 0),
+        selected_count=len(final_selected),
+        rendered_count=rendered_count,
+        uploaded_count=effective_uploads,
+        failed_count=failed_count,
+        total_time_str=total_time_str,
+        timings=telemetry_timings,
+        report_items=report_items,
     )
 
     status = "success" if (len(published_shorts) > 0 or (not publish and len(rendered_approved_items) > 0)) else "no_shorts_published"
     return {
         "status": status,
-        "source_videos_processed": source_videos_processed,
-        "eligible_candidates_count": stats["eligible_pool_count"],
-        "rendered_count": len(rendered_approved_items),
+        "source_video_id": src_id,
+        "source_videos_processed": 1,
+        "raw_candidates_count": len(raw_cands),
+        "candidates_sent_to_gemini": len(candidates_sent),
+        "tier_a_count": stats.get("tier_a_count", 0),
+        "tier_b_count": stats.get("tier_b_count", 0),
+        "final_selected": final_selected,
+        "rendered_count": rendered_count,
+        "uploaded_count": effective_uploads,
+        "failed_count": failed_count,
         "published_shorts": published_shorts,
+        "timings": telemetry_timings,
+        "total_time": round(total_time_sec, 2),
         "stats": stats,
+        "eligible_candidates_count": stats.get("eligible_pool_count", 0),
     }
 
 

@@ -81,18 +81,19 @@ class TestProductionReadiness(unittest.TestCase):
     # 1. Gemini model is valid / configurable
     # =========================================================================
     def test_01_gemini_model_default_and_env_configurable(self):
-        # Safe default should not be retired gemini-1.5
+        # Safe default should be gemini-3.8-flash
         default_model = resolve_gemini_model()
+        self.assertEqual(default_model, "gemini-3.8-flash")
         self.assertNotIn("1.5", default_model)
         self.assertIn("flash", default_model.lower())
 
         # Configurable via environment variable
-        with patch.dict(os.environ, {GEMINI_MODEL_ENV: "gemini-2.5-flash"}):
-            self.assertEqual(resolve_gemini_model(), "gemini-2.5-flash")
+        with patch.dict(os.environ, {GEMINI_MODEL_ENV: "gemini-3.8-flash"}):
+            self.assertEqual(resolve_gemini_model(), "gemini-3.8-flash")
 
         # Handles models/ prefix cleanly
-        with patch.dict(os.environ, {GEMINI_MODEL_ENV: "models/gemini-2.5-flash"}):
-            self.assertEqual(resolve_gemini_model(), "gemini-2.5-flash")
+        with patch.dict(os.environ, {GEMINI_MODEL_ENV: "models/gemini-3.8-flash"}):
+            self.assertEqual(resolve_gemini_model(), "gemini-3.8-flash")
 
     def test_02_gemini_model_rejects_retired_models(self):
         # Obsolete models must raise GeminiModelConfigError
@@ -113,7 +114,7 @@ class TestProductionReadiness(unittest.TestCase):
 
         with self.assertRaises(GeminiModelConfigError):
             validate_gemini_model(
-                model_name="gemini-2.5-flash",
+                model_name="gemini-3.8-flash",
                 client=mock_client,
                 probe=True,
                 use_cache=False,
@@ -131,7 +132,7 @@ class TestProductionReadiness(unittest.TestCase):
                         sample_transcript,
                         sample_candidates,
                         api_key="test_key",
-                        model_name="gemini-2.5-flash",
+                        model_name="gemini-3.8-flash",
                     )
 
     # =========================================================================
