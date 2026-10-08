@@ -203,23 +203,40 @@ def run_gemini_smoke_test(
         # Validate model existence & capabilities
         validate_gemini_model(model_name=resolved_model, client=client, probe=False)
 
-        response = client.models.generate_content(
-            model=resolved_model,
-            contents="Reply with the single word OK.",
-            config=types.GenerateContentConfig(temperature=0.0),
-        )
-        text = (response.text or "").strip()
-        if not text:
-            raise GeminiModelConfigError(
-                f"Gemini smoke test failed: Model '{resolved_model}' returned an empty text response."
-            )
+        max_attempts = 4
+        last_error = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = client.models.generate_content(
+                    model=resolved_model,
+                    contents="Reply with the single word OK.",
+                    config=types.GenerateContentConfig(temperature=0.0),
+                )
+                text = (response.text or "").strip()
+                if not text:
+                    raise GeminiModelConfigError(
+                        f"Gemini smoke test failed: Model '{resolved_model}' returned an empty text response."
+                    )
 
-        print(f"[Gemini Smoke Test] SUCCESS: Model '{resolved_model}' verified and responsive (Output: '{text}').\n")
-        return {
-            "success": True,
-            "model": resolved_model,
-            "response": text,
-        }
+                print(f"[Gemini Smoke Test] SUCCESS: Model '{resolved_model}' verified and responsive (Output: '{text}').\n")
+                return {
+                    "success": True,
+                    "model": resolved_model,
+                    "response": text,
+                }
+            except Exception as e:
+                last_error = e
+                err_str = str(e).lower()
+                # Fail immediately on fatal auth/config errors
+                if any(code in err_str for code in ["401", "403", "404", "permission_denied", "not_found", "unauthorized"]):
+                    raise
+                # Retry on transient capacity spikes (503 / 429)
+                if attempt < max_attempts:
+                    backoff = attempt * 5
+                    print(f"[Gemini Smoke Test] Transient issue on attempt {attempt}/{max_attempts} ({e}). Retrying in {backoff}s...")
+                    time.sleep(backoff)
+                else:
+                    raise last_error
     except Exception as e:
         if isinstance(e, GeminiModelConfigError):
             print(f"[Gemini Smoke Test] FAILED: {e}\n")
