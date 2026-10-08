@@ -43,10 +43,15 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install System Dependencies (FFmpeg)
+      - name: Verify System Dependencies (FFmpeg)
         run: |
-          sudo apt update
-          sudo apt install -y ffmpeg
+          if ! command -v ffmpeg &> /dev/null; then
+            echo "FFmpeg not pre-installed. Installing..."
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="15"
+            sudo apt-get install -y ffmpeg
+          else
+            echo "FFmpeg is already installed on runner image."
+          fi
           ffmpeg -version
 
       - name: Install Python Dependencies
