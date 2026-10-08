@@ -1106,14 +1106,16 @@ def run_daily_autopilot(
             })
 
     # Section 10: SOURCE COMPLETION
-    # Mark the single stream processed
+    # Mark the single stream processed ONLY if at least one clip was uploaded
     if publish:
-        record_processed_id(src_id, title=src_title, txt_file=state_file)
         if published_shorts:
+            record_processed_id(src_id, title=src_title, txt_file=state_file)
             try:
                 sync_channel_learning_loop()
             except Exception as e:
                 print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
+        else:
+            print(f"[Autopilot] Zero qualifying Shorts uploaded for source '{src_id}'. Source will NOT be marked processed.")
     else:
         print(f"[Autopilot] Notice: Running in dry-run mode (publish=False). State file '{state_file}' will NOT be modified.")
 

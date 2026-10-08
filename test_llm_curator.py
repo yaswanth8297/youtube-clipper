@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import MagicMock, patch
 from llm_curator import (
     extract_transcript_in_window,
     evaluate_and_refine_candidates,
@@ -192,6 +193,158 @@ class TestLLMCurator(unittest.TestCase):
         with patch("llm_curator.get_gemini_api_key", return_value=None):
             with self.assertRaises(GeminiModelConfigError):
                 run_gemini_smoke_test(model_name="gemini-3.8-flash")
+
+
+    @patch("time.sleep")
+    def test_429_retry_with_exponential_backoff(self, mock_sleep):
+        from llm_curator import GeminiRateLimiter
+
+        limiter = GeminiRateLimiter(rpm_limit=100.0, jitter=False)
+        mock_api = MagicMock()
+        mock_api.side_effect = [
+            Exception("429 RESOURCE_EXHAUSTED: Quota exceeded"),
+            Exception("429 RESOURCE_EXHAUSTED: Rate limit hit"),
+            "SUCCESS_RESPONSE",
+        ]
+
+        result = limiter.execute_with_retry(mock_api)
+        self.assertEqual(result, "SUCCESS_RESPONSE")
+        self.assertEqual(limiter.gemini_retry_count, 2)
+        self.assertEqual(limiter.gemini_429_count, 2)
+        self.assertEqual(limiter.gemini_success_count, 1)
+        self.assertEqual(limiter.gemini_failed_count, 0)
+        mock_sleep.assert_any_call(8.0)
+        mock_sleep.assert_any_call(16.0)
+
+    @patch("time.sleep")
+    def test_retry_after_handling(self, mock_sleep):
+        from llm_curator import GeminiRateLimiter, extract_retry_after
+
+        err1 = Exception("Resource exhausted. Please retry in 12.5s.")
+        self.assertEqual(extract_retry_after(err1), 12.5)
+
+        err2 = Exception("Rate limit")
+        err2.details = [{"retryDelay": "3.5s"}]
+        self.assertEqual(extract_retry_after(err2), 3.5)
+
+        err3 = Exception("Rate limit")
+        mock_resp = MagicMock()
+        mock_resp.headers = {"Retry-After": "7.0"}
+        err3.response = mock_resp
+        self.assertEqual(extract_retry_after(err3), 7.0)
+
+        limiter = GeminiRateLimiter(rpm_limit=100.0, jitter=False)
+        mock_api = MagicMock()
+        mock_api.side_effect = [
+            Exception("Resource exhausted. Please retry in 4.0s."),
+            "OK",
+        ]
+        result = limiter.execute_with_retry(mock_api)
+        self.assertEqual(result, "OK")
+        mock_sleep.assert_any_call(4.0)
+
+    def test_rpm_delay_pacing(self):
+        import os
+        import time
+        from llm_curator import compute_rpm_delay, GeminiRateLimiter
+
+        self.assertEqual(compute_rpm_delay(4.0, jitter=False), 15.0)
+        self.assertEqual(compute_rpm_delay(6.0, jitter=False), 10.0)
+
+        with patch.dict(os.environ, {"GEMINI_RPM_LIMIT": "12"}):
+            self.assertEqual(compute_rpm_delay(jitter=False), 5.0)
+
+        limiter = GeminiRateLimiter(rpm_limit=60.0, jitter=False)
+        limiter.last_request_time = time.time() - 0.4
+        with patch("time.sleep") as mock_sleep:
+            waited = limiter.wait_for_slot()
+            self.assertAlmostEqual(waited, 0.6, places=1)
+            mock_sleep.assert_called_once()
+
+    @patch("time.sleep")
+    def test_permanent_gemini_failure_exhausts_retries(self, mock_sleep):
+        from llm_curator import GeminiRateLimiter
+
+        limiter = GeminiRateLimiter(rpm_limit=100.0, max_retries=3, jitter=False)
+        mock_api = MagicMock()
+        mock_api.side_effect = Exception("429 RESOURCE_EXHAUSTED")
+
+        result = limiter.execute_with_retry(mock_api, candidate_count=4)
+        self.assertIsNone(result)
+        self.assertEqual(limiter.gemini_retry_count, 3)
+        self.assertEqual(limiter.gemini_429_count, 4)
+        self.assertEqual(limiter.gemini_failed_count, 4)
+        self.assertEqual(limiter.gemini_success_count, 0)
+
+    @patch("time.sleep")
+    @patch("llm_curator.validate_gemini_model")
+    def test_no_heuristic_score_after_429_exhaustion(self, mock_validate, mock_sleep):
+        from llm_curator import evaluate_and_refine_candidates
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = Exception("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+        candidates = [
+            {"clip_start": 10.0, "clip_end": 35.0, "audio_spikes": [15.0], "heatmap_value": 0.8},
+            {"clip_start": 50.0, "clip_end": 75.0, "audio_spikes": [55.0], "heatmap_value": 0.9},
+        ]
+
+        with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                results = evaluate_and_refine_candidates(
+                    self.sample_transcript,
+                    candidates,
+                    api_key="fake_key",
+                    min_score=75.0,
+                )
+                self.assertEqual(results, [])
+
+    @patch("time.sleep")
+    @patch("llm_curator.validate_gemini_model")
+    def test_successful_scoring_after_retry(self, mock_validate, mock_sleep):
+        import json
+        from llm_curator import evaluate_and_refine_candidates
+
+        mock_client = MagicMock()
+        mock_valid_response = MagicMock()
+        gemini_json = [
+            {
+                "candidate_id": 1,
+                "viral_score": 88.5,
+                "standalone_score": 9.0,
+                "refined_start": 15.5,
+                "refined_end": 32.0,
+                "best_title": "He Thought This Would Actually Work 💀",
+                "title_candidates": ["He Thought This Would Actually Work 💀"],
+                "description": "Crazy moment",
+                "tags": ["DrDonut", "Shorts"],
+                "hashtags": "#DrDonut #Shorts",
+                "reason": "High drama and payoff",
+            }
+        ]
+        mock_valid_response.text = json.dumps(gemini_json)
+
+        mock_client.models.generate_content.side_effect = [
+            Exception("429 RESOURCE_EXHAUSTED"),
+            mock_valid_response,
+        ]
+
+        candidates = [
+            {"clip_start": 15.0, "clip_end": 30.0, "audio_spikes": [18.5], "heatmap_value": 0.85}
+        ]
+
+        with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                results = evaluate_and_refine_candidates(
+                    self.sample_transcript,
+                    candidates,
+                    api_key="fake_key",
+                    min_score=75.0,
+                )
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["viral_score"], 88.5)
+                self.assertEqual(results[0]["standalone_score"], 9.0)
+                self.assertEqual(results[0]["title"], "He Thought This Would Actually Work 💀")
 
 
 if __name__ == "__main__":

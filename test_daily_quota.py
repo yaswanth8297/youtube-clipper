@@ -254,6 +254,28 @@ class TestDailyQuotaSystem(unittest.TestCase):
         self.assertLessEqual(len(selected), DAILY_MAX_UPLOADS)
         self.assertEqual(len(selected), 5)
 
+    # 14. zero clips uploaded -> source must NOT be marked processed
+    @patch("daily_autopilot.fetch_eligible_sources")
+    @patch("daily_autopilot.run_pipeline")
+    def test_14_zero_clips_uploaded_does_not_mark_source_processed(self, mock_pipeline, mock_fetch):
+        mock_fetch.return_value = [
+            {"video_id": "zero_vid", "url": "https://youtube.com/watch?v=zero_vid", "title": "Zero Qualifying Clips Stream"},
+        ]
+        # Pipeline produces zero qualifying candidates
+        mock_pipeline.return_value = {
+            "candidates": [],
+            "timings": {},
+            "title": "Zero Qualifying Clips Stream",
+            "duration": 600.0,
+            "raw_candidates": [],
+        }
+
+        with patch("daily_autopilot.record_processed_id") as mock_record:
+            res = run_daily_autopilot(publish=True)
+            self.assertEqual(res["status"], "no_shorts_published")
+            self.assertEqual(res["source_video_id"], "zero_vid")
+            mock_record.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
