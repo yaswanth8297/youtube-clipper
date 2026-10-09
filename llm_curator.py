@@ -112,8 +112,11 @@ def get_gemini_max_evaluations() -> int:
     return DEFAULT_GEMINI_MAX_PER_RUN
 
 
-def is_gemini_enabled() -> bool:
-    """Returns True if Gemini is enabled by configuration and within budget for this run."""
+def is_gemini_enabled(api_key: Optional[str] = None) -> bool:
+    """Returns True if Gemini is enabled by configuration and within budget for this run.
+
+    Defaults to False if GEMINI_ENABLED=false or GEMINI_DISABLED=1 or key is missing or budget is reached.
+    """
     if _gemini_disabled_for_run:
         return False
     if os.environ.get("GEMINI_DISABLED", "").strip().lower() in ("1", "true", "yes"):
@@ -121,7 +124,7 @@ def is_gemini_enabled() -> bool:
     enabled_env = os.environ.get("GEMINI_ENABLED", "").strip().lower()
     if enabled_env in ("0", "false", "no"):
         return False
-    key = get_gemini_api_key()
+    key = get_gemini_api_key(api_key)
     if not key:
         return False
     if _gemini_evaluations_this_run >= get_gemini_max_evaluations():
@@ -481,15 +484,47 @@ class GeminiRateLimiter:
     ) -> Any:
         """Executes a Gemini API call with rate pacing and immediate quota exhaustion cutoff.
 
+        Enforces hard evaluation limit at the lowest request boundary. Never exceeds configured max evaluations.
         Returns result on success, or None on quota/auth/server failure.
         On 429 or quota exhaustion, immediately disables Gemini for this run with NO retry loop.
         """
+        # Strict low-level boundary enforcement
+        if is_gemini_disabled_for_run():
+            print("  [Gemini Rate Limiter] Gemini is disabled for this run. Refusing API request.")
+            return None
+
+        if os.environ.get("GEMINI_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+            print("  [Gemini Rate Limiter] Gemini is disabled via GEMINI_DISABLED. Refusing API request.")
+            return None
+
+        if os.environ.get("GEMINI_ENABLED", "").strip().lower() in ("0", "false", "no"):
+            print("  [Gemini Rate Limiter] Gemini is disabled via GEMINI_ENABLED. Refusing API request.")
+            return None
+
+        max_evals = get_gemini_max_evaluations()
+        current_evals = get_gemini_evaluations_count()
+        remaining_budget = max(0, max_evals - current_evals)
+
+        if remaining_budget <= 0:
+            print(f"  [Gemini Rate Limiter] Evaluation budget reached ({current_evals}/{max_evals}). Refusing API request.")
+            disable_gemini_for_run(f"Run evaluation budget reached ({max_evals})")
+            return None
+
+        if candidate_count > remaining_budget:
+            print(f"  [Gemini Rate Limiter] Candidate batch ({candidate_count}) exceeds remaining budget ({remaining_budget}). "
+                  f"Refusing call to enforce strict limit of {max_evals} evaluations.")
+            self.gemini_failed_count += candidate_count
+            return None
+
         attempt = 0
         while True:
             self.wait_for_slot()
             try:
                 result = call_fn(*args, **kwargs)
                 self.gemini_success_count += candidate_count
+                increment_gemini_evaluations_count(candidate_count)
+                if get_gemini_evaluations_count() >= max_evals:
+                    disable_gemini_for_run(f"Completed run evaluation budget of {max_evals}")
                 return result
             except Exception as e:
                 # 429 or Quota exhaustion -> NEVER retry! Immediately disable Gemini for this run.
@@ -995,7 +1030,7 @@ def evaluate_and_refine_candidates(
 
     # Determine whether Gemini client should be initialized
     gemini_client = None
-    if key and is_gemini_enabled():
+    if key and is_gemini_enabled(key):
         gemini_client = genai.Client(api_key=key)
 
     # Handle legacy 0-10 scale if passed by older caller
@@ -1084,7 +1119,7 @@ def evaluate_and_refine_candidates(
 
     # Step 3: Optional Gemini Verification (ONLY on top 3-5 strong candidates)
     evaluated_candidates: List[Dict[str, Any]] = list(locally_evaluated)
-    gemini_active = gemini_client is not None and is_gemini_enabled()
+    gemini_active = gemini_client is not None and is_gemini_enabled(key)
 
     if gemini_active and deduped_strong:
         max_evals = max_gemini_evals if max_gemini_evals is not None else get_gemini_max_evaluations()
@@ -1237,7 +1272,6 @@ def evaluate_and_refine_candidates(
                                       f"Standalone: {standalone_val:3.1f}/10 | [{final_start:6.1f}s -> {final_end:6.1f}s] | '{title}'")
                                 break
 
-                increment_gemini_evaluations_count(len(gemini_targets))
                 rate_limiter.print_summary(total_candidates=len(gemini_targets))
             else:
                 print("  [LLM Curator] Gemini evaluation unavailable. Continuing with local scoring.")

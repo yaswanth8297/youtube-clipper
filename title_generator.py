@@ -784,7 +784,8 @@ def generate_event_aware_titles(
     )
     used_titles = used_titles or []
 
-    if gemini_client:
+    from llm_curator import is_gemini_enabled, disable_gemini_for_run
+    if gemini_client and is_gemini_enabled():
         prompt = (
             "You are an elite title editor for DrDonut YouTube Shorts.\n"
             "Generate 3 curiosity-driven, highly specific titles based ON THE ACTUAL EVENT.\n\n"
@@ -849,6 +850,7 @@ def generate_event_aware_titles(
                     return valid[0]["title"], scored, event_data
         except Exception as e:
             print(f"[TitleGenerator] Gemini event-aware generation fallback ({e})")
+            disable_gemini_for_run(f"Title generation API failure: {e}")
 
     heuristic_cands = generate_event_titles_heuristic(
         event_data=event_data,

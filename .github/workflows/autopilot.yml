@@ -104,7 +104,7 @@ jobs:
         run: |
           echo "GEMINI_API_KEY=$GEMINI_KEY" > .env
           echo "GEMINI_MODEL=${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}" >> .env
-          echo "GEMINI_ENABLED=${{ vars.GEMINI_ENABLED || 'true' }}" >> .env
+          echo "GEMINI_ENABLED=${{ vars.GEMINI_ENABLED || 'false' }}" >> .env
           echo "GEMINI_MAX_PER_RUN=${{ vars.GEMINI_MAX_PER_RUN || '3' }}" >> .env
           echo "GEMINI_MAX_DAILY_EVALUATIONS=${{ vars.GEMINI_MAX_DAILY_EVALUATIONS || '3' }}" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
@@ -135,7 +135,7 @@ jobs:
       - name: Gemini Pre-flight Smoke Test
         env:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
-          GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'true' }}
+          GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
         run: |
           echo "=== Running Gemini Pre-flight Smoke Test ==="
@@ -144,7 +144,7 @@ jobs:
       - name: Run Daily Autopilot Pipeline
         env:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
-          GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'true' }}
+          GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
         run: |
           echo "=== Python version ==="

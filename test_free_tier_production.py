@@ -468,6 +468,99 @@ class TestFreeTierProductionSuite(unittest.TestCase):
         self.assertIn(3, approved_ids)
         self.assertNotIn(2, approved_ids)
 
+    # 24. Lowest-level request boundary enforcement in GeminiRateLimiter
+    def test_24_lowest_level_rate_limiter_rejects_exceeding_candidate_budget(self):
+        from llm_curator import GeminiRateLimiter
+        with patch.dict(os.environ, {
+            "GEMINI_ENABLED": "true",
+            "GEMINI_MAX_PER_RUN": "3",
+            "GEMINI_API_KEY": "AIzaSyDummyKeyValidForTest123",
+        }):
+            limiter = GeminiRateLimiter()
+            mock_fn = MagicMock(return_value="success")
+
+            # A batch with 4 candidates exceeds the run budget of 3 -> must be rejected at boundary!
+            result = limiter.execute_with_retry(mock_fn, candidate_count=4)
+            self.assertIsNone(result)
+            mock_fn.assert_not_called()
+            self.assertEqual(get_gemini_evaluations_count(), 0)
+
+            # A batch within budget (2 candidates) succeeds and updates count
+            result_ok = limiter.execute_with_retry(mock_fn, candidate_count=2)
+            self.assertEqual(result_ok, "success")
+            self.assertEqual(get_gemini_evaluations_count(), 2)
+
+            # Next batch of 2 exceeds remaining budget (1 left) -> must be rejected!
+            result_exceed = limiter.execute_with_retry(mock_fn, candidate_count=2)
+            self.assertIsNone(result_exceed)
+            self.assertEqual(get_gemini_evaluations_count(), 2)
+
+    # 25. Pipeline evaluates at most 3 candidates with Gemini even with 20 input candidates
+    def test_25_pipeline_never_exceeds_3_gemini_evaluations_with_20_candidates(self):
+        twenty_candidates = [
+            {"clip_start": i * 40.0, "clip_end": i * 40.0 + 30.0, "audio_spikes": [i * 40.0 + 5.0]}
+            for i in range(20)
+        ]
+        with patch.dict(os.environ, {
+            "GEMINI_ENABLED": "true",
+            "GEMINI_MAX_PER_RUN": "3",
+            "GEMINI_API_KEY": "AIzaSyDummyKeyValidForTest123",
+        }):
+            mock_client = MagicMock()
+            mock_resp = MagicMock()
+            mock_resp.text = (
+                '[{"candidate_id": 1, "viral_score": 88.0, "standalone_score": 8.5, '
+                '"refined_start": 0.0, "refined_end": 30.0, "title": "Scammed for 150 Billion! 💀"}]'
+            )
+            mock_client.models.generate_content.return_value = mock_resp
+
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                with patch("llm_curator.get_gemini_api_key", return_value="AIzaSyDummyKeyValidForTest123"):
+                    with patch("llm_curator.validate_gemini_model"):
+                        results = evaluate_and_refine_candidates(
+                            transcript_segments=self.sample_transcript,
+                            candidates=twenty_candidates,
+                            min_score=50.0,
+                        )
+                        eval_count = get_gemini_evaluations_count()
+                        self.assertLessEqual(eval_count, 3)
+                        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+                        self.assertTrue(len(results) > 0)
+
+    # 26. Proves complete zero Gemini API calls when GEMINI_ENABLED=false (default)
+    def test_26_zero_gemini_calls_when_gemini_disabled_default(self):
+        twenty_candidates = [
+            {"clip_start": i * 40.0, "clip_end": i * 40.0 + 30.0, "audio_spikes": [i * 40.0 + 5.0]}
+            for i in range(20)
+        ]
+        # In default state (no GEMINI_ENABLED env var or explicitly false)
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "false"}, clear=False):
+            self.assertFalse(is_gemini_enabled())
+            with patch("llm_curator.genai.Client") as mock_client:
+                results = evaluate_and_refine_candidates(
+                    transcript_segments=self.sample_transcript,
+                    candidates=twenty_candidates,
+                    min_score=50.0,
+                )
+                # Absolute zero API calls
+                mock_client.assert_not_called()
+                self.assertEqual(get_gemini_evaluations_count(), 0)
+                self.assertTrue(len(results) > 0)
+                # Verify titles and scores were all generated 100% locally
+                for r in results:
+                    self.assertIn("viral_score", r)
+                    self.assertIn("title", r)
+                    self.assertTrue(len(r["title"]) > 0)
+
+    # 27. Smoke test makes zero calls and exits 0 when GEMINI_ENABLED=false
+    def test_27_smoke_test_makes_zero_calls_when_gemini_disabled(self):
+        from gemini_smoke_test import main as smoke_main
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "false"}, clear=False):
+            with patch("llm_curator.genai.Client") as mock_client:
+                code = smoke_main()
+                self.assertEqual(code, 0)
+                mock_client.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,9 +253,9 @@ class TestLLMCurator(unittest.TestCase):
         mock_api = MagicMock()
         mock_api.side_effect = Exception("403 Forbidden")
 
-        result = limiter.execute_with_retry(mock_api, candidate_count=4)
+        result = limiter.execute_with_retry(mock_api, candidate_count=3)
         self.assertIsNone(result)
-        self.assertEqual(limiter.gemini_failed_count, 4)
+        self.assertEqual(limiter.gemini_failed_count, 3)
         self.assertTrue(is_gemini_disabled_for_run())
 
     @patch("time.sleep")
