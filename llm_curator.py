@@ -60,6 +60,75 @@ RETIRED_GEMINI_MODEL_PATTERNS = (
     r"^gemini-pro-vision$",
 )
 
+DEFAULT_GEMINI_MAX_DAILY_EVALUATIONS = 3
+DEFAULT_GEMINI_MAX_PER_RUN = 3
+
+# Run-level tracking for $0-cost free tier operation
+_gemini_disabled_for_run: bool = False
+_gemini_evaluations_this_run: int = 0
+
+
+def reset_gemini_run_state() -> None:
+    """Resets run-level Gemini state (for new daily autopilot runs and test suites)."""
+    global _gemini_disabled_for_run, _gemini_evaluations_this_run
+    _gemini_disabled_for_run = False
+    _gemini_evaluations_this_run = 0
+
+
+def disable_gemini_for_run(reason: str = "") -> None:
+    """Disables Gemini evaluations for the remainder of the current run."""
+    global _gemini_disabled_for_run
+    _gemini_disabled_for_run = True
+    if reason:
+        print(f"[LLM Curator] Gemini disabled for this run: {reason}. Pipeline will use local scoring.")
+
+
+def is_gemini_disabled_for_run() -> bool:
+    """Returns True if Gemini has been disabled for the current run."""
+    return _gemini_disabled_for_run
+
+
+def get_gemini_evaluations_count() -> int:
+    """Returns count of candidates evaluated by Gemini during the current run."""
+    return _gemini_evaluations_this_run
+
+
+def increment_gemini_evaluations_count(count: int = 1) -> None:
+    """Increments the count of candidates evaluated by Gemini in the current run."""
+    global _gemini_evaluations_this_run
+    _gemini_evaluations_this_run += count
+
+
+def get_gemini_max_evaluations() -> int:
+    """Returns max candidate evaluations allowed for Gemini per run (default: 3)."""
+    val = (os.environ.get("GEMINI_MAX_PER_RUN") or os.environ.get("GEMINI_MAX_DAILY_EVALUATIONS") or "").strip()
+    if val:
+        try:
+            parsed = int(val)
+            if parsed > 0:
+                return min(5, max(1, parsed))
+        except ValueError:
+            pass
+    return DEFAULT_GEMINI_MAX_PER_RUN
+
+
+def is_gemini_enabled() -> bool:
+    """Returns True if Gemini is enabled by configuration and within budget for this run."""
+    if _gemini_disabled_for_run:
+        return False
+    if os.environ.get("GEMINI_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    enabled_env = os.environ.get("GEMINI_ENABLED", "").strip().lower()
+    if enabled_env in ("0", "false", "no"):
+        return False
+    key = get_gemini_api_key()
+    if not key:
+        return False
+    if _gemini_evaluations_this_run >= get_gemini_max_evaluations():
+        return False
+    return True
+
+
 
 class GeminiModelConfigError(RuntimeError):
     """Fatal Gemini configuration problem (unsupported model, invalid key, no access).
@@ -367,12 +436,12 @@ def is_transient_error(exc: BaseException) -> bool:
 
 
 class GeminiRateLimiter:
-    """Manages rate-limited execution of Gemini API requests with 429 backoff and telemetry."""
+    """Manages rate-limited execution of Gemini API requests with quota safeguards and telemetry."""
 
     def __init__(
         self,
         rpm_limit: Optional[float] = None,
-        max_retries: int = 3,
+        max_retries: int = 1,
         jitter: bool = True,
     ):
         self.rpm_limit = rpm_limit if rpm_limit is not None else get_gemini_rpm_limit()
@@ -381,7 +450,7 @@ class GeminiRateLimiter:
         self.jitter = jitter
         self.last_request_time: float = 0.0
 
-        # Telemetry required by production rules
+        # Telemetry
         self.gemini_success_count: int = 0
         self.gemini_429_count: int = 0
         self.gemini_retry_count: int = 0
@@ -410,10 +479,10 @@ class GeminiRateLimiter:
         candidate_count: int = 1,
         **kwargs: Any,
     ) -> Any:
-        """Executes a Gemini API call with rate pacing, 429 Retry-After/exponential backoff.
+        """Executes a Gemini API call with rate pacing and immediate quota exhaustion cutoff.
 
-        Returns result on success, or None on permanent exhaustion/failure.
-        Raises GeminiModelConfigError immediately on fatal auth/config/model errors.
+        Returns result on success, or None on quota/auth/server failure.
+        On 429 or quota exhaustion, immediately disables Gemini for this run with NO retry loop.
         """
         attempt = 0
         while True:
@@ -423,34 +492,36 @@ class GeminiRateLimiter:
                 self.gemini_success_count += candidate_count
                 return result
             except Exception as e:
-                # Fail immediately on fatal auth/config/model errors (do not retry)
+                # 429 or Quota exhaustion -> NEVER retry! Immediately disable Gemini for this run.
+                if is_429_error(e):
+                    self.gemini_429_count += 1
+                    self.gemini_failed_count += candidate_count
+                    disable_gemini_for_run(f"HTTP 429 / Quota exhausted: {e}")
+                    print(f"  [Gemini Rate Limiter] 429 Rate Limit / Quota exhausted ({e}). "
+                          f"Stopping Gemini evaluation for the rest of this run.")
+                    return None
+
+                # Fatal auth / config / permission errors
                 if is_fatal_gemini_error(e):
                     self.gemini_failed_count += candidate_count
-                    raise
+                    disable_gemini_for_run(f"Configuration or authorization error: {e}")
+                    if gemini_required_by_env():
+                        raise
+                    return None
 
-                is_429 = is_429_error(e)
-                transient = is_transient_error(e)
-
-                if is_429:
-                    self.gemini_429_count += 1
-
-                if (is_429 or transient) and attempt < self.max_retries:
+                # Transient backend issues (e.g. 503 / 504 / timeout) - at most 1 lightweight retry
+                if is_transient_error(e) and attempt < self.max_retries:
                     attempt += 1
                     self.gemini_retry_count += 1
-                    retry_after = extract_retry_after(e)
-                    if retry_after is not None:
-                        backoff = min(65.0, max(1.0, retry_after + (random.uniform(0.1, 0.5) if self.jitter else 0.0)))
-                    else:
-                        backoff = min(60.0, (2 ** attempt) * 4.0 + (random.uniform(0.1, 0.5) if self.jitter else 0.0))
-
-                    print(f"  [Gemini Rate Limiter] {'429 Rate Limit' if is_429 else 'Transient API error'} "
-                          f"on attempt {attempt}/{self.max_retries}. Backing off for {backoff:.1f}s...")
+                    backoff = 2.0 + (random.uniform(0.1, 0.5) if self.jitter else 0.0)
+                    print(f"  [Gemini Rate Limiter] Transient API error on attempt {attempt}/{self.max_retries}. Backing off for {backoff:.1f}s...")
                     time.sleep(backoff)
                     continue
 
-                # Retries exhausted or non-retryable API error
+                # Failure after retries or other error
                 self.gemini_failed_count += candidate_count
-                print(f"  [Gemini Rate Limiter] Request failed permanently ({e}).")
+                disable_gemini_for_run(f"Request failed: {e}")
+                print(f"  [Gemini Rate Limiter] Request failed ({e}). Continuing with local scoring.")
                 return None
 
     def record_stopped_candidates(self, count: int) -> None:
@@ -780,6 +851,121 @@ def parse_gemini_batch_response(raw_text: str) -> List[Dict[str, Any]]:
     return []
 
 
+def score_candidate_locally(
+    cand: Dict[str, Any],
+    transcript_segments: List[Dict[str, Any]],
+    channel_prof: Optional[Dict[str, Any]] = None,
+    default_tags: Optional[List[str]] = None,
+    default_hashtags: str = "#DrDonut #Minecraft #Shorts",
+) -> Dict[str, Any]:
+    """Scores a single candidate using the Empirical Heuristic Engine (100% free, local)."""
+    default_tags = default_tags or ["DrDonut", "Minecraft", "Lifesteal", "Shorts"]
+    cand_start = cand["clip_start"]
+    cand_end = cand["clip_end"]
+    audio_spikes = cand.get("audio_spikes", [])
+
+    buf_start = max(0.0, cand_start - 12.0)
+    buf_end = cand_end + 12.0
+    excerpt_data = extract_transcript_in_window(transcript_segments, buf_start, buf_end)
+
+    transcript_lines = []
+    for seg in excerpt_data.get("segments", []):
+        s_t = seg.get("start", 0.0)
+        e_t = seg.get("end", 0.0)
+        txt = seg.get("text", "").strip()
+        if txt:
+            transcript_lines.append(f"[{s_t:.1f}s -> {e_t:.1f}s]: \"{txt}\"")
+    formatted_transcript = "\n".join(transcript_lines) or excerpt_data.get("text", "").strip()
+
+    opening_eval = evaluate_opening_candidates(
+        candidate_window=(cand_start, cand_end),
+        transcript_segments=transcript_segments,
+        audio_spikes=audio_spikes,
+    )
+    selected_start = opening_eval["selected_start"]
+
+    ref_s, ref_e = refine_clip_boundaries(
+        ref_start=selected_start,
+        ref_end=cand_end,
+        transcript_segments=transcript_segments,
+        audio_spikes=audio_spikes,
+        min_duration=14.0,
+        max_duration=55.0,
+    )
+
+    refined_excerpt = extract_transcript_in_window(transcript_segments, ref_s, ref_e)
+    refined_text = refined_excerpt.get("text", "") or formatted_transcript
+
+    heur = calculate_heuristic_viral_score(
+        transcript_text=refined_text,
+        duration=ref_e - ref_s,
+        audio_spike_count=len(audio_spikes),
+        has_heatmap=cand.get("type") in ("DUAL_SIGNAL", "HEATMAP_ONLY"),
+        heatmap_val=cand.get("heatmap_value", 0.0),
+        channel_profile=channel_prof,
+    )
+    v_score = heur["viral_score"]
+
+    from title_generator import generate_event_aware_titles
+    best_t, t_cands, ev_data = generate_event_aware_titles(
+        transcript_text=refined_text,
+        visual_context=cand.get("reason", ""),
+    )
+
+    final_start, final_end = refine_clip_boundaries(
+        ref_start=ref_s,
+        ref_end=ref_e,
+        transcript_segments=transcript_segments,
+        audio_spikes=audio_spikes,
+        min_duration=14.0,
+        max_duration=55.0,
+    )
+
+    title = re.sub(r"#\w+", "", best_t).strip()
+    standalone_val = heur.get("breakdown", {}).get("standalone_understanding", 8.0)
+
+    cand_data = dict(cand)
+    cand_data.update({
+        "viral_score": round(v_score, 1),
+        "standalone_score": round(standalone_val, 1),
+        "breakdown": heur.get("breakdown", {}),
+        "refined_start": final_start,
+        "refined_end": final_end,
+        "clip_start": final_start,
+        "clip_end": final_end,
+        "duration": round(final_end - final_start, 1),
+        "title": title,
+        "title_candidates": [c["title"] if isinstance(c, dict) else str(c) for c in t_cands],
+        "title_candidates_scored": t_cands,
+        "title_accuracy_score": t_cands[0].get("accuracy", 8.5) if t_cands and isinstance(t_cands[0], dict) else 8.5,
+        "event_summary": ev_data.get("event_summary", ""),
+        "opening_candidates": opening_eval["candidates"],
+        "selected_opening": opening_eval["selected_opening"],
+        "scroll_stop_worthy": heur.get("scroll_stop_worthy", True),
+        "specific_interest_reason": heur.get("specific_interest_reason", "High stakes stream moment"),
+        "best_title": best_t,
+        "description": (
+            f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
+            f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
+            f"Subscribe for daily DrDonut clips! 🚀"
+        ),
+        "tags": list(default_tags),
+        "hashtags": default_hashtags,
+        "metadata": {
+            "title": title,
+            "description": (
+                f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
+                f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
+                f"Subscribe for daily DrDonut clips! 🚀"
+            ),
+            "tags": list(default_tags),
+            "hashtags": default_hashtags,
+        },
+        "reason": f"Empirical channel scoring: {heur.get('breakdown')} | Event: {ev_data.get('event_summary')}",
+    })
+    return cand_data
+
+
 def evaluate_and_refine_candidates(
     transcript_segments: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
@@ -787,15 +973,30 @@ def evaluate_and_refine_candidates(
     min_score: float = 75.0,  # 0-100 scale (>= 75 is high-potential)
     model_name: Optional[str] = None,
     top_k: int = 5,
+    max_gemini_evals: Optional[int] = None,
+    require_gemini: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
-    """Evaluates candidate highlight moments against DrDonut channel benchmarks and ranks top viral clips."""
+    """Evaluates candidate highlight moments with local scoring as primary and optional Gemini verification for top 3.
+
+    Architecture:
+      1. Local scoring (audio peaks, transcript hooks, emotional cues, gameplay activity) evaluates ALL candidates.
+      2. Keep and filter strongest candidates.
+      3. If Gemini is enabled (and not quota-exhausted), send ONLY top 3 candidates for final editorial review.
+      4. If Gemini fails (429, quota, 403, timeout, etc.), immediately fall back to local scores without crashing.
+      5. Final Quality Gate selects genuine Shorts.
+    """
     channel_prof = load_channel_profile()
     default_tags = ["DrDonut", "Minecraft", "Lifesteal", "Shorts"]
     default_hashtags = "#DrDonut #Minecraft #Shorts"
 
     resolved_model = resolve_gemini_model(model_name)
     key = get_gemini_api_key(api_key)
-    gemini_client = genai.Client(api_key=key) if key else None
+    must_require_gemini = gemini_required_by_env() if require_gemini is None else require_gemini
+
+    # Determine whether Gemini client should be initialized
+    gemini_client = None
+    if key and is_gemini_enabled():
+        gemini_client = genai.Client(api_key=key)
 
     # Handle legacy 0-10 scale if passed by older caller
     normalized_min_score = min_score * 10.0 if min_score <= 10.0 else min_score
@@ -805,14 +1006,18 @@ def evaluate_and_refine_candidates(
         try:
             validate_gemini_model(model_name=resolved_model, client=gemini_client, probe=True)
         except Exception as e:
-            if is_fatal_gemini_error(e):
+            err_str = str(e)
+            if "404" in err_str or "not_found" in err_str.lower() or "retired" in err_str.lower() or isinstance(e, GeminiModelConfigError):
                 raise GeminiModelConfigError(
                     f"Gemini startup model validation failed for '{resolved_model}': {e}. "
                     "Cannot silently fall back to heuristic scoring."
                 ) from e
-            # Re-raise GeminiModelConfigError directly
-            if isinstance(e, GeminiModelConfigError):
-                raise
+            if must_require_gemini:
+                raise GeminiModelConfigError(f"Gemini model validation failed: {e}") from e
+            else:
+                print(f"[LLM Curator] Notice: Gemini model validation failed ({e}). Proceeding in local-only mode.")
+                disable_gemini_for_run(f"Startup model validation failed: {e}")
+                gemini_client = None
 
     # Filter and normalize valid candidates
     valid_candidates: List[Dict[str, Any]] = []
@@ -841,70 +1046,77 @@ def evaluate_and_refine_candidates(
             continue
 
     total_candidates = len(valid_candidates)
-    print(f"\n[LLM Curator] Evaluating {total_candidates} candidate(s) using "
-          f"{'Gemini (' + resolved_model + ')' if gemini_client else 'Empirical Knowledge Engine (Heuristic)'} "
-          f"[Target: Top-{top_k}, Min Score: {normalized_min_score:.1f}/100]...")
-
     if not valid_candidates:
         return []
 
-    evaluated_candidates: List[Dict[str, Any]] = []
+    print(f"\n[LLM Curator] Evaluating {total_candidates} candidate(s) with Primary Local Heuristic Engine "
+          f"[Target: Top-{top_k}, Min Score: {normalized_min_score:.1f}/100]...")
 
-    if gemini_client:
-        system_prompt = (
-            "You are the executive content editor for the YouTube channel @dr.donut_clipzzz.\n"
-            "Your mission is to find the moments with the HIGHEST probability of going viral as Shorts.\n\n"
-            "LEARNED PATTERNS FROM SUCCESSFUL UPLOADS ON THIS CHANNEL:\n"
-            "1. SMP SCAMS & AUCTION DRAMA (13K-27K views): Staggering sums ($150 Billion), server economy manipulation, master troll reveals.\n"
-            "2. MINECRAFT MECHANICS & DEBATES (27K views): Controversial opinions (Farlands 12M vs 30M blocks, blue wall vs soul of Minecraft), call to debate ('Who agrees?').\n"
-            "3. SUDDEN PANIC & DISASTERS (8K views): Screaming chaos ('What happened to Ben?!'), butterfly effect disasters.\n"
-            "4. TACTICAL RAIDS & BETRAYAL (4K views): Geometry / trident triangulation schemes, fake replica mods, unexpected twists.\n\n"
-            "STRICT REJECTION (Score 0-40):\n"
-            "- Stream downtime, waiting for server restarts, reading tech support messages.\n"
-            "- Reading chat math questions or donation lists slowly.\n"
-            "- Inside jokes without outsider context.\n"
-            "- Cut off mid-sentence or ending before the punchline.\n\n"
-            "SCORING RUBRIC (0-100 Total):\n"
-            "- Hook Strength (0-20): Stops scrolling in 0-2s ('Wait what?', high-stakes number, provocative question).\n"
-            "- Payoff Strength (0-20): Satisfying resolution / punchline / climax.\n"
-            "- Emotional Intensity (0-15): Genuine scream, laughter, shock, tension.\n"
-            "- Curiosity (0-15): Viewer must know what happens next.\n"
-            "- Standalone Understanding (0-10): Understandable without watching the full 4h stream.\n"
-            "- Visual Interest (0-10): Action, motion, chaotic gameplay.\n"
-            "- Replay & Comment Potential (0-10): Urge to rewatch or comment ('Who agrees?').\n"
-            "- Context Penalty (Subtract 0-30): Deduct heavily if requires deep stream lore.\n\n"
-            "TITLE RULES:\n"
-            "- NEVER simply copy the first subtitle words.\n"
-            "- Create a curiosity-driven title (35-65 chars) with 1 relevant emoji (🔥, 💀, 😱, 🤯, 😂, 👀, 😈, ⚡, 🗿, 🚨).\n"
-            "- Explain the idea without spoiling the payoff (e.g. 'He Really Thought This Would Work 💀', 'The Plan Was Perfect... Until This Happened').\n"
-            "- Provide 3 candidate titles in your response.\n\n"
-            "Return JSON matching:\n"
-            "[\n"
-            "  {\n"
-            "    'candidate_id': int,\n"
-            "    'viral_score': float (0-100),\n"
-            "    'standalone_score': float (0-10),\n"
-            "    'refined_start': float,\n"
-            "    'refined_end': float,\n"
-            "    'duration_category': 'punchy' | 'normal' | 'deep_story',\n"
-            "    'hook_text': str,\n"
-            "    'title_candidates': [str, str, str],\n"
-            "    'best_title': str,\n"
-            "    'description': str,\n"
-            "    'tags': [str],\n"
-            "    'hashtags': str,\n"
-            "    'reason': str\n"
-            "  }\n"
-            "]"
+    # Step 1: PRIMARY LOCAL SCORING for all valid candidates
+    locally_evaluated: List[Dict[str, Any]] = []
+    for cand in valid_candidates:
+        cand_scored = score_candidate_locally(
+            cand=cand,
+            transcript_segments=transcript_segments,
+            channel_prof=channel_prof,
+            default_tags=default_tags,
+            default_hashtags=default_hashtags,
         )
+        locally_evaluated.append(cand_scored)
 
-        rate_limiter = GeminiRateLimiter(rpm_limit=get_gemini_rpm_limit(), jitter=True)
-        batch_size = get_gemini_batch_size()
-        batches = [valid_candidates[i:i + batch_size] for i in range(0, len(valid_candidates), batch_size)]
+    # Sort locally evaluated candidates descending by viral score
+    locally_evaluated.sort(key=lambda c: float(c.get("viral_score", 0.0)), reverse=True)
 
-        for batch_idx, batch in enumerate(batches):
+    # Step 2: Strong candidates selection (Tier A / B contenders)
+    strong_candidates = [
+        c for c in locally_evaluated
+        if float(c.get("viral_score", 0.0)) >= 75.0
+        and float(c.get("standalone_score", 0.0)) >= 7.0
+        and c.get("scroll_stop_worthy") is not False
+    ]
+
+    # Deduplicate strong candidates within 60s
+    deduped_strong: List[Dict[str, Any]] = []
+    for cand in strong_candidates:
+        c_start = float(cand.get("clip_start", 0.0))
+        if not any(abs(c_start - float(u.get("clip_start", 0.0))) < 60.0 for u in deduped_strong):
+            deduped_strong.append(cand)
+
+    # Step 3: Optional Gemini Verification (ONLY on top 3-5 strong candidates)
+    evaluated_candidates: List[Dict[str, Any]] = list(locally_evaluated)
+    gemini_active = gemini_client is not None and is_gemini_enabled()
+
+    if gemini_active and deduped_strong:
+        max_evals = max_gemini_evals if max_gemini_evals is not None else get_gemini_max_evaluations()
+        budget = max(0, min(max_evals - get_gemini_evaluations_count(), len(deduped_strong)))
+
+        if budget > 0:
+            gemini_targets = deduped_strong[:budget]
+            print(f"\n[LLM Curator] Sending ONLY top {len(gemini_targets)} strong candidate(s) to Gemini "
+                  f"for editorial verification (Budget remaining: {budget})...")
+
+            system_prompt = (
+                "You are the executive content editor for the YouTube channel @dr.donut_clipzzz.\n"
+                "Your mission is to evaluate top candidate moments for YouTube Shorts.\n\n"
+                "LEARNED PATTERNS FROM SUCCESSFUL UPLOADS ON THIS CHANNEL:\n"
+                "1. SMP SCAMS & AUCTION DRAMA: Staggering sums ($150 Billion), server economy manipulation, master troll reveals.\n"
+                "2. MINECRAFT MECHANICS & DEBATES: Controversial opinions (Farlands 12M vs 30M blocks, soul of Minecraft), call to debate ('Who agrees?').\n"
+                "3. SUDDEN PANIC & DISASTERS: Screaming chaos ('What happened to Ben?!'), butterfly effect disasters.\n"
+                "4. TACTICAL RAIDS & BETRAYAL: Geometry / trident triangulation schemes, fake replica mods, unexpected twists.\n\n"
+                "SCORING RUBRIC (0-100 Total):\n"
+                "- Hook Strength (0-20), Payoff Strength (0-20), Emotional Intensity (0-15), Curiosity (0-15), "
+                "Standalone Understanding (0-10), Visual Interest (0-10), Replay & Comment Potential (0-10), Context Penalty (Subtract 0-30).\n\n"
+                "TITLE RULES:\n"
+                "- NEVER simply copy the first subtitle words.\n"
+                "- Create a curiosity-driven title (35-65 chars) with 1 relevant emoji (🔥, 💀, 😱, 🤯, 😂, 👀, 😈, ⚡, 🗿, 🚨).\n"
+                "- Explain the idea without spoiling the payoff.\n"
+                "- Provide 3 candidate titles in your response.\n\n"
+                "Return JSON matching array of objects with keys: candidate_id, viral_score, standalone_score, "
+                "refined_start, refined_end, duration_category, hook_text, title_candidates, best_title, description, tags, hashtags, reason."
+            )
+
             batch_items = []
-            for cand in batch:
+            for cand in gemini_targets:
                 cid = cand["candidate_id"]
                 c_start = cand["clip_start"]
                 c_end = cand["clip_end"]
@@ -933,6 +1145,7 @@ def evaluate_and_refine_candidates(
                 })
 
             user_prompt = format_gemini_batch_prompt(batch_items)
+            rate_limiter = GeminiRateLimiter(rpm_limit=get_gemini_rpm_limit(), jitter=True)
 
             def do_generate():
                 return gemini_client.models.generate_content(
@@ -945,218 +1158,98 @@ def evaluate_and_refine_candidates(
                     ),
                 )
 
-            response = rate_limiter.execute_with_retry(do_generate, candidate_count=len(batch))
+            response = rate_limiter.execute_with_retry(do_generate, candidate_count=len(batch_items))
 
-            if response is None:
-                # Quota or permanent 429 exhaustion: do NOT fall back to heuristic scoring!
-                # Safely stop candidate evaluation and continue with only successfully evaluated candidates.
-                unreached = sum(len(b) for b in batches[batch_idx + 1:])
-                rate_limiter.record_stopped_candidates(unreached)
-                print(f"  [LLM Curator] Gemini evaluation stopped due to quota/rate-limit exhaustion. "
-                      f"Continuing with {len(evaluated_candidates)} successfully evaluated candidate(s).")
-                break
+            if response is not None:
+                raw_json = (response.text or "").strip()
+                parsed_evals = parse_gemini_batch_response(raw_json)
+                eval_by_id = {}
+                for p in parsed_evals:
+                    p_id = p.get("candidate_id")
+                    if p_id is not None:
+                        try:
+                            eval_by_id[int(p_id)] = p
+                        except (ValueError, TypeError):
+                            pass
 
-            raw_json = (response.text or "").strip()
-            parsed_evals = parse_gemini_batch_response(raw_json)
+                # Update the target candidates with Gemini evaluation
+                for pos, b_item in enumerate(batch_items):
+                    cid = b_item["candidate_id"]
+                    eval_data = eval_by_id.get(cid)
+                    if not eval_data and pos < len(parsed_evals):
+                        eval_data = parsed_evals[pos]
 
-            eval_by_id = {}
-            for p in parsed_evals:
-                cid = p.get("candidate_id")
-                if cid is not None:
-                    try:
-                        eval_by_id[int(cid)] = p
-                    except (ValueError, TypeError):
-                        pass
+                    if eval_data and "viral_score" in eval_data:
+                        v_score = float(eval_data.get("viral_score", 0.0))
+                        if v_score <= 10.0:
+                            v_score = v_score * 10.0
 
-            for pos, b_item in enumerate(batch_items):
-                cid = b_item["candidate_id"]
-                eval_data = eval_by_id.get(cid)
-                if not eval_data and pos < len(parsed_evals):
-                    eval_data = parsed_evals[pos]
+                        try:
+                            standalone_val = float(eval_data.get("standalone_score", 8.0))
+                        except (TypeError, ValueError):
+                            standalone_val = 8.0
 
-                if not eval_data or "viral_score" not in eval_data:
-                    rate_limiter.gemini_success_count -= 1
-                    rate_limiter.gemini_failed_count += 1
-                    print(f"  * Candidate #{cid:02d}: Gemini evaluation missing or unparseable. Skipping (no heuristic fallback).")
-                    continue
+                        raw_ref_s = float(eval_data.get("refined_start", b_item["cand_start"]))
+                        raw_ref_e = float(eval_data.get("refined_end", b_item["cand_end"]))
+                        hook_text = str(eval_data.get("hook_text", "")).strip()
 
-                v_score = float(eval_data.get("viral_score", 0.0))
-                if v_score <= 10.0:
-                    v_score = v_score * 10.0
+                        final_start, final_end = refine_clip_boundaries(
+                            ref_start=raw_ref_s,
+                            ref_end=raw_ref_e,
+                            transcript_segments=transcript_segments,
+                            audio_spikes=b_item["audio_spikes"],
+                            hook_sentence=hook_text,
+                            min_duration=14.0,
+                            max_duration=55.0,
+                        )
 
-                try:
-                    standalone_val = float(eval_data.get("standalone_score", 8.0))
-                except (TypeError, ValueError):
-                    standalone_val = 8.0
+                        title = str(eval_data.get("best_title") or eval_data.get("title", "")).strip()
+                        title = re.sub(r"#\w+", "", title).strip()
 
-                raw_ref_s = float(eval_data.get("refined_start", b_item["cand_start"]))
-                raw_ref_e = float(eval_data.get("refined_end", b_item["cand_end"]))
-                hook_text = str(eval_data.get("hook_text", "")).strip()
+                        # Locate item in evaluated_candidates and update
+                        for cand_item in evaluated_candidates:
+                            if cand_item["candidate_id"] == cid:
+                                cand_item.update({
+                                    "viral_score": round(v_score, 1),
+                                    "standalone_score": round(standalone_val, 1),
+                                    "refined_start": final_start,
+                                    "refined_end": final_end,
+                                    "clip_start": final_start,
+                                    "clip_end": final_end,
+                                    "duration": round(final_end - final_start, 1),
+                                    "title": title,
+                                    "title_candidates": eval_data.get("title_candidates", [title]),
+                                    "title_candidates_scored": eval_data.get("title_candidates_scored", []),
+                                    "title_accuracy_score": float(eval_data.get("title_accuracy_score", 8.5)),
+                                    "event_summary": eval_data.get("event_summary", ""),
+                                    "scroll_stop_worthy": eval_data.get("scroll_stop_worthy", True),
+                                    "specific_interest_reason": (
+                                        str(eval_data.get("specific_interest_reason") or eval_data.get("reason") or "").strip()
+                                        if len(str(eval_data.get("specific_interest_reason") or eval_data.get("reason") or "").split()) >= 5
+                                        else "High stakes stream moment with viral narrative payoff"
+                                    ),
+                                    "description": eval_data.get("description", cand_item.get("description", "")),
+                                    "tags": eval_data.get("tags") or default_tags,
+                                    "hashtags": eval_data.get("hashtags") or default_hashtags,
+                                    "reason": eval_data.get("reason", "Curated by Gemini AI Editorial Engine"),
+                                })
+                                print(f"  * Candidate #{cid:02d} (Gemini verified) -> Score: {v_score:4.1f}/100 | "
+                                      f"Standalone: {standalone_val:3.1f}/10 | [{final_start:6.1f}s -> {final_end:6.1f}s] | '{title}'")
+                                break
 
-                final_start, final_end = refine_clip_boundaries(
-                    ref_start=raw_ref_s,
-                    ref_end=raw_ref_e,
-                    transcript_segments=transcript_segments,
-                    audio_spikes=b_item["audio_spikes"],
-                    hook_sentence=hook_text,
-                    min_duration=14.0,
-                    max_duration=55.0,
-                )
-
-                title = str(eval_data.get("best_title") or eval_data.get("title", "")).strip()
-                title = re.sub(r"#\w+", "", title).strip()
-
-                cand_data = dict(b_item["cand"])
-                cand_data.update({
-                    "viral_score": round(v_score, 1),
-                    "standalone_score": round(standalone_val, 1),
-                    "refined_start": final_start,
-                    "refined_end": final_end,
-                    "clip_start": final_start,
-                    "clip_end": final_end,
-                    "duration": round(final_end - final_start, 1),
-                    "title": title,
-                    "title_candidates": eval_data.get("title_candidates", [title]),
-                    "title_candidates_scored": eval_data.get("title_candidates_scored", []),
-                    "title_accuracy_score": float(eval_data.get("title_accuracy_score", 8.5)),
-                    "event_summary": eval_data.get("event_summary", ""),
-                    "scroll_stop_worthy": eval_data.get("scroll_stop_worthy", True),
-                    "specific_interest_reason": (
-                        str(eval_data.get("specific_interest_reason") or eval_data.get("reason") or "").strip()
-                        if len(str(eval_data.get("specific_interest_reason") or eval_data.get("reason") or "").split()) >= 5
-                        else "High stakes stream moment with viral narrative payoff"
-                    ),
-                    "description": eval_data.get("description", ""),
-                    "tags": eval_data.get("tags") or default_tags,
-                    "hashtags": eval_data.get("hashtags") or default_hashtags,
-                    "metadata": {
-                        "title": title,
-                        "description": eval_data.get("description", ""),
-                        "tags": eval_data.get("tags") or default_tags,
-                        "hashtags": eval_data.get("hashtags") or default_hashtags,
-                    },
-                    "reason": eval_data.get("reason", "Curated by Gemini AI Editorial Engine"),
-                })
-
-                print(f"  * Candidate #{cid:02d} -> Score: {v_score:4.1f}/100 | Standalone: {standalone_val:3.1f}/10 | "
-                      f"[{final_start:6.1f}s -> {final_end:6.1f}s] ({final_end - final_start:4.1f}s) | '{title}'")
-                evaluated_candidates.append(cand_data)
-
-        rate_limiter.print_summary(total_candidates=total_candidates)
-
+                increment_gemini_evaluations_count(len(gemini_targets))
+                rate_limiter.print_summary(total_candidates=len(gemini_targets))
+            else:
+                print("  [LLM Curator] Gemini evaluation unavailable. Continuing with local scoring.")
+                disable_gemini_for_run("API returned no response or quota reached")
     else:
-        # Empirical Heuristic Engine for offline runs / test suite
-        for cand in valid_candidates:
-            idx = cand["candidate_id"]
-            cand_start = cand["clip_start"]
-            cand_end = cand["clip_end"]
-            audio_spikes = cand.get("audio_spikes", [])
+        if not gemini_active:
+            print("  [LLM Curator] Gemini evaluation disabled or offline. Operating 100% on local scoring engine.")
 
-            buf_start = max(0.0, cand_start - 12.0)
-            buf_end = cand_end + 12.0
-            excerpt_data = extract_transcript_in_window(transcript_segments, buf_start, buf_end)
+    # Re-sort evaluated candidates by final viral score
+    evaluated_candidates.sort(key=lambda c: float(c.get("viral_score", 0.0)), reverse=True)
 
-            transcript_lines = []
-            for seg in excerpt_data.get("segments", []):
-                s_t = seg.get("start", 0.0)
-                e_t = seg.get("end", 0.0)
-                txt = seg.get("text", "").strip()
-                if txt:
-                    transcript_lines.append(f"[{s_t:.1f}s -> {e_t:.1f}s]: \"{txt}\"")
-            formatted_transcript = "\n".join(transcript_lines) or excerpt_data.get("text", "").strip()
-
-            opening_eval = evaluate_opening_candidates(
-                candidate_window=(cand_start, cand_end),
-                transcript_segments=transcript_segments,
-                audio_spikes=audio_spikes,
-            )
-            selected_start = opening_eval["selected_start"]
-
-            ref_s, ref_e = refine_clip_boundaries(
-                ref_start=selected_start,
-                ref_end=cand_end,
-                transcript_segments=transcript_segments,
-                audio_spikes=audio_spikes,
-                min_duration=14.0,
-                max_duration=55.0,
-            )
-
-            refined_excerpt = extract_transcript_in_window(transcript_segments, ref_s, ref_e)
-            refined_text = refined_excerpt.get("text", "") or formatted_transcript
-
-            heur = calculate_heuristic_viral_score(
-                transcript_text=refined_text,
-                duration=ref_e - ref_s,
-                audio_spike_count=len(audio_spikes),
-                has_heatmap=cand.get("type") in ("DUAL_SIGNAL", "HEATMAP_ONLY"),
-                heatmap_val=cand.get("heatmap_value", 0.0),
-                channel_profile=channel_prof,
-            )
-            v_score = heur["viral_score"]
-
-            from title_generator import generate_event_aware_titles
-            best_t, t_cands, ev_data = generate_event_aware_titles(
-                transcript_text=refined_text,
-                visual_context=cand.get("reason", ""),
-            )
-
-            final_start, final_end = refine_clip_boundaries(
-                ref_start=ref_s,
-                ref_end=ref_e,
-                transcript_segments=transcript_segments,
-                audio_spikes=audio_spikes,
-                min_duration=14.0,
-                max_duration=55.0,
-            )
-
-            title = re.sub(r"#\w+", "", best_t).strip()
-            standalone_val = heur.get("breakdown", {}).get("standalone_understanding", 8.0)
-
-            cand_data = dict(cand)
-            cand_data.update({
-                "viral_score": round(v_score, 1),
-                "standalone_score": round(standalone_val, 1),
-                "breakdown": heur.get("breakdown", {}),
-                "refined_start": final_start,
-                "refined_end": final_end,
-                "clip_start": final_start,
-                "clip_end": final_end,
-                "duration": round(final_end - final_start, 1),
-                "title": title,
-                "title_candidates": [c["title"] for c in t_cands],
-                "title_candidates_scored": t_cands,
-                "title_accuracy_score": t_cands[0].get("accuracy", 8.5) if t_cands else 8.5,
-                "event_summary": ev_data.get("event_summary", ""),
-                "opening_candidates": opening_eval["candidates"],
-                "selected_opening": opening_eval["selected_opening"],
-                "scroll_stop_worthy": heur["scroll_stop_worthy"],
-                "specific_interest_reason": heur["specific_interest_reason"],
-                "best_title": best_t,
-                "description": (
-                    f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
-                    f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
-                    f"Subscribe for daily DrDonut clips! 🚀"
-                ),
-                "tags": list(default_tags),
-                "hashtags": default_hashtags,
-                "metadata": {
-                    "title": title,
-                    "description": (
-                        f"DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\n"
-                        f"Credit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\n"
-                        f"Subscribe for daily DrDonut clips! 🚀"
-                    ),
-                    "tags": list(default_tags),
-                    "hashtags": default_hashtags,
-                },
-                "reason": f"Empirical channel scoring: {heur['breakdown']} | Event: {ev_data.get('event_summary')}",
-            })
-
-            print(f"  * Candidate #{idx:02d} -> Score: {v_score:4.1f}/100 | "
-                  f"[{final_start:6.1f}s -> {final_end:6.1f}s] ({final_end - final_start:4.1f}s) | '{title}'")
-            evaluated_candidates.append(cand_data)
-
-    # Apply Quality Gate & Anti-Cannibalization Filter
+    # Step 4: Apply Quality Gate & Anti-Cannibalization Filter
     qgate = QualityGate(
         min_viral_score=normalized_min_score,
         min_time_gap_seconds=60.0,
@@ -1182,4 +1275,4 @@ def evaluate_and_refine_candidates(
         print(f"  #{rank} | Score: {s_val:4.1f}/100 | [{s_t:6.1f}s -> {e_t:6.1f}s] ({dur:4.1f}s) | '{w.get('title')}'")
     print("=" * 80 + "\n")
 
-    return approved_winners
+    return approved_winners

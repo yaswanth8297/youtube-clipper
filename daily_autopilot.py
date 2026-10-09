@@ -35,7 +35,11 @@ from feedback_loop import sync_channel_learning_loop
 from llm_curator import (
     DEFAULT_GEMINI_MODEL,
     GeminiModelConfigError,
+    disable_gemini_for_run,
     get_gemini_api_key,
+    get_gemini_evaluations_count,
+    is_gemini_enabled,
+    reset_gemini_run_state,
     resolve_gemini_model,
     run_gemini_smoke_test,
 )
@@ -829,15 +833,18 @@ def run_daily_autopilot(
     """
     t_start = time.time()
 
-    # Step 0: Cheap Gemini Pre-Flight Smoke Test
+    # Step 0: Optional Cheap Gemini Pre-Flight Smoke Test (runs only if Gemini is enabled)
+    reset_gemini_run_state()
     resolved_model = resolve_gemini_model(gemini_model)
     effective_key = get_gemini_api_key(gemini_api_key)
-    if effective_key:
+    if effective_key and is_gemini_enabled():
         try:
             run_gemini_smoke_test(model_name=resolved_model, api_key=effective_key)
-        except GeminiModelConfigError as e:
-            print(f"[Autopilot FATAL] Gemini pre-flight smoke test failed: {e}")
-            raise
+        except Exception as e:
+            print(f"[Autopilot Notice] Gemini pre-flight smoke test failed: {e}. Disabling Gemini for this run and proceeding with local scoring.")
+            disable_gemini_for_run(f"Smoke test failed: {e}")
+    else:
+        print("[Autopilot] Gemini is disabled or unconfigured. Proceeding with 100% local scoring engine.")
 
     processed_ids = load_processed_ids(txt_file=state_file)
     eligible_sources: List[Dict[str, str]] = []
@@ -943,7 +950,7 @@ def run_daily_autopilot(
     metadata = pipeline_result.get("metadata", {})
     duration = float(metadata.get("duration") or 0.0)
     raw_cands = pipeline_result.get("candidates", [])
-    candidates_sent = pipeline_result.get("candidates_to_evaluate", raw_cands)
+    gemini_sent_count = pipeline_result.get("candidates_sent_to_gemini", get_gemini_evaluations_count())
     curated_cands = pipeline_result.get("curated_candidates", [])
 
     for c in curated_cands:
@@ -1142,7 +1149,7 @@ def run_daily_autopilot(
         source_title=f"{src_id} ({src_title})" if src_title else src_id,
         source_duration=duration,
         candidates_discovered=len(raw_cands),
-        candidates_sent=len(candidates_sent),
+        candidates_sent=gemini_sent_count,
         tier_a_count=stats.get("tier_a_count", 0),
         tier_b_count=stats.get("tier_b_count", 0),
         selected_count=len(final_selected),
@@ -1160,7 +1167,7 @@ def run_daily_autopilot(
         "source_video_id": src_id,
         "source_videos_processed": 1,
         "raw_candidates_count": len(raw_cands),
-        "candidates_sent_to_gemini": len(candidates_sent),
+        "candidates_sent_to_gemini": gemini_sent_count,
         "tier_a_count": stats.get("tier_a_count", 0),
         "tier_b_count": stats.get("tier_b_count", 0),
         "final_selected": final_selected,

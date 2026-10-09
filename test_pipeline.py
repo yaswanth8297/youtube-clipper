@@ -26,6 +26,7 @@ from llm_curator import (
     DEFAULT_GEMINI_MODEL,
     evaluate_and_refine_candidates,
     get_gemini_api_key,
+    get_gemini_evaluations_count,
     resolve_gemini_model,
     GeminiModelConfigError,
 )
@@ -680,14 +681,27 @@ def run_pipeline(
     t_transcription = time.time() - t_tr0
 
     t_llm0 = time.time()
-    curated_candidates = evaluate_and_refine_candidates(
-        transcript_segments=transcript_segments,
-        candidates=candidates_to_evaluate,
-        api_key=gemini_api_key,
-        min_score=min_viral_score,
-        model_name=resolved_gemini_model,
-        top_k=max_shorts,
-    )
+    try:
+        curated_candidates = evaluate_and_refine_candidates(
+            transcript_segments=transcript_segments,
+            candidates=candidates_to_evaluate,
+            api_key=gemini_api_key,
+            min_score=min_viral_score,
+            model_name=resolved_gemini_model,
+            top_k=max_shorts,
+        )
+    except Exception as e:
+        print(f"[Pipeline Notice] Gemini curation failed ({e}). Falling back to 100% local scoring.")
+        from llm_curator import disable_gemini_for_run
+        disable_gemini_for_run(str(e))
+        curated_candidates = evaluate_and_refine_candidates(
+            transcript_segments=transcript_segments,
+            candidates=candidates_to_evaluate,
+            api_key=None,
+            min_score=min_viral_score,
+            model_name=resolved_gemini_model,
+            top_k=max_shorts,
+        )
     t_llm_ranking = time.time() - t_llm0
 
     for c in curated_candidates:
@@ -857,6 +871,7 @@ def run_pipeline(
         "rendered_items": rendered_items,
         "rejected_items": rejected_items,
         "published_shorts": published_shorts,
+        "candidates_sent_to_gemini": get_gemini_evaluations_count(),
         "timings": timings,
     }
 
