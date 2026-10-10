@@ -575,10 +575,14 @@ def run_pipeline(
                 ap_time = float(ap.get("time", 0.0))
                 ap_ratio = float(ap.get("ratio", 2.5))
                 ap_contrast = float(ap.get("contrast", 2.0))
+                ap_burst = float(ap.get("burst_duration", 0.5))
+                ap_impulse = bool(ap.get("is_impulse", False))
             else:
                 ap_time = float(ap)
                 ap_ratio = 2.5
                 ap_contrast = 2.0
+                ap_burst = 0.5
+                ap_impulse = False
 
             raw_signals.append({
                 "signal": SIGNAL_AUDIO_SPIKE,
@@ -586,11 +590,14 @@ def run_pipeline(
                 "clip_end": min(total_duration, ap_time + 18.0),
                 "strength": round(ap_ratio, 2),
                 "contrast": round(ap_contrast, 2),
+                "burst_duration": ap_burst,
+                "is_impulse": ap_impulse,
                 "audio_peak_time": ap_time,
                 "reason": f"Audio volume/scream spike ({ap_ratio:.1f}x baseline, {ap_contrast:.1f}x contrast at {ap_time:.1f}s)",
             })
 
         # Signal 3-6: YouTube captions & dialogue/curiosity triggers
+        captions: List[Dict[str, Any]] = []
         try:
             captions = fetch_source_captions(ingestion, youtube_url)
             if captions:
@@ -645,6 +652,7 @@ def run_pipeline(
         candidates=all_candidates,
         target_count=target_eval_count,
         min_separation_seconds=30.0,
+        transcript_segments=captions,
     )
     if len(candidates_to_evaluate) > MAX_CANDIDATES_TO_EVALUATE:
         candidates_to_evaluate = candidates_to_evaluate[:MAX_CANDIDATES_TO_EVALUATE]

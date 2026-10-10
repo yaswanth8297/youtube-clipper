@@ -46,6 +46,55 @@ SIGNAL_NARRATIVE_CLIMAX = "narrative_climax"
 SIGNAL_VISUAL_ACTIVITY = "visual_activity"
 
 
+def _parse_vtt_subtitles(vtt_text: str) -> List[Dict[str, Any]]:
+    """Parses WebVTT subtitle text into timeline segments with word boundaries."""
+    segments: List[Dict[str, Any]] = []
+    cue_pattern = re.compile(
+        r"(?:(\d{2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{2}):)?(\d{2}):(\d{2})\.(\d{3})"
+    )
+    blocks = re.split(r"\n\s*\n", vtt_text)
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        timing_idx = -1
+        for i, line in enumerate(lines):
+            if "-->" in line:
+                timing_idx = i
+                break
+        if timing_idx == -1:
+            continue
+        m = cue_pattern.search(lines[timing_idx])
+        if not m:
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
+        start_sec = (int(h1 or 0) * 3600) + (int(m1) * 60) + int(s1) + (int(ms1) / 1000.0)
+        end_sec = (int(h2 or 0) * 3600) + (int(m2) * 60) + int(s2) + (int(ms2) / 1000.0)
+
+        text_lines = lines[timing_idx + 1:]
+        raw_text = " ".join(text_lines)
+        clean_text = re.sub(r"<[^>]+>", "", raw_text).strip()
+        if not clean_text or clean_text == "\n":
+            continue
+
+        raw_words = clean_text.split()
+        dur = max(end_sec - start_sec, 0.5)
+        w_dur = dur / max(len(raw_words), 1)
+        words: List[Dict[str, Any]] = []
+        for w_idx, w in enumerate(raw_words):
+            w_s = round(start_sec + (w_idx * w_dur), 2)
+            words.append({
+                "word": w,
+                "start": w_s,
+                "end": round(w_s + min(w_dur, 0.4), 2),
+            })
+        segments.append({
+            "start": round(start_sec, 2),
+            "end": round(end_sec, 2),
+            "text": clean_text,
+            "words": words,
+        })
+    return segments
+
+
 def fetch_source_captions(
     ingestion: YouTubeIngestion,
     video_url: str,
@@ -60,6 +109,9 @@ def fetch_source_captions(
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "en-auto"],
     }
     if ingestion.cookies_file and os.path.exists(ingestion.cookies_file):
         ydl_opts["cookiefile"] = ingestion.cookies_file
@@ -87,55 +139,69 @@ def fetch_source_captions(
                 return []
 
             json3_url = None
+            vtt_url = None
             for fmt in en_subs:
-                if fmt.get("ext") == "json3":
+                ext = fmt.get("ext")
+                if ext == "json3" and not json3_url:
                     json3_url = fmt.get("url")
-                    break
+                elif ext == "vtt" and not vtt_url:
+                    vtt_url = fmt.get("url")
 
-            if not json3_url:
+            if not json3_url and not vtt_url:
                 return []
 
-            req = urllib.request.Request(
-                json3_url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            if json3_url:
+                req = urllib.request.Request(
+                    json3_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
 
-            events = data.get("events", [])
-            segments: List[Dict[str, Any]] = []
+                events = data.get("events", [])
+                segments: List[Dict[str, Any]] = []
 
-            for ev in events:
-                start_ms = ev.get("tStartMs", 0)
-                dur_ms = ev.get("dDurationMs", 0)
-                segs = ev.get("segs", [])
-                text = "".join(s.get("utf8", "") for s in segs).strip()
-                if not text or text == "\n":
-                    continue
-
-                words: List[Dict[str, Any]] = []
-                for s in segs:
-                    w_text = s.get("utf8", "").strip()
-                    if not w_text or w_text == "\n":
+                for ev in events:
+                    start_ms = ev.get("tStartMs", 0)
+                    dur_ms = ev.get("dDurationMs", 0)
+                    segs = ev.get("segs", [])
+                    text = "".join(s.get("utf8", "") for s in segs).strip()
+                    if not text or text == "\n":
                         continue
-                    w_offset = s.get("tOffsetMs", 0)
-                    w_start = (start_ms + w_offset) / 1000.0
-                    words.append({
-                        "word": w_text,
-                        "start": round(w_start, 2),
-                        "end": round(w_start + 0.35, 2),
+
+                    words: List[Dict[str, Any]] = []
+                    for s in segs:
+                        w_text = s.get("utf8", "").strip()
+                        if not w_text or w_text == "\n":
+                            continue
+                        w_offset = s.get("tOffsetMs", 0)
+                        w_start = (start_ms + w_offset) / 1000.0
+                        words.append({
+                            "word": w_text,
+                            "start": round(w_start, 2),
+                            "end": round(w_start + 0.35, 2),
+                        })
+
+                    seg_start = start_ms / 1000.0
+                    seg_end = (start_ms + dur_ms) / 1000.0
+                    segments.append({
+                        "start": round(seg_start, 2),
+                        "end": round(seg_end, 2),
+                        "text": text,
+                        "words": words,
                     })
 
-                seg_start = start_ms / 1000.0
-                seg_end = (start_ms + dur_ms) / 1000.0
-                segments.append({
-                    "start": round(seg_start, 2),
-                    "end": round(seg_end, 2),
-                    "text": text,
-                    "words": words,
-                })
-
-            return segments
+                return segments
+            elif vtt_url:
+                req = urllib.request.Request(
+                    vtt_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    vtt_text = resp.read().decode("utf-8", errors="replace")
+                return _parse_vtt_subtitles(vtt_text)
+            else:
+                return []
     except Exception as e:
         print(f"  [candidate_discovery] Note: could not fetch YouTube auto captions ({e})")
         return []
@@ -265,9 +331,18 @@ def detect_transcript_signals(
         r"\b(bounty|pearl\s+stasis|stasis\s+chamber|pull\s+it|cheater|cheating|hacker|"
         r"clutch|saved\s+you|200\s+mil|100\s+mil|unexpected\s+death|popped\s+to\s+my|"
         r"one\s+shot|one\s+totem|drowning|oxygen|air|water|underwater|he\s+hit\s+me|"
-        r"punch\s+me|why\s+did\s+you|what\s+did\s+i\s+do|already\s+dying|trapped|run\s+run)\b",
+        r"punch\s+me|why\s+did\s+you|what\s+did\s+i\s+do|already\s+dying|trapped|run\s+run|"
+        r"unraided\s+base|raided\s+base|base\s+raid|nether\s+roof|totem|toteming|offhand|"
+        r"hearts|heart|lifesteal|revive|elytra|wither|mace|obsidian|bedrock|scam|scammed|"
+        r"grief|griefed|stealing|stole|duel|tournament|crystal)\b",
         re.IGNORECASE
     )
+
+    anti_patterns = [
+        re.compile(r"\b(my\s+main\s+mic|my\s+mic|problems?\s+every\s+stream|audio\s+check|can\s+you\s+hear\s+me)\b", re.IGNORECASE),
+        re.compile(r"\b(welcome\s+to\s+the\s+stream|what'?s\s+good\s+guys|starting\s+the\s+stream|welcome\s+in|hello\s+welcome)\b", re.IGNORECASE),
+        re.compile(r"\b(thanks\s+for\s+the\s+sub|donation|reading\s+chat|streamlabs|obs|test\s+test)\b", re.IGNORECASE),
+    ]
 
     for i, seg in enumerate(segments):
         t_start = seg.get("start", 0.0)
@@ -284,6 +359,10 @@ def detect_transcript_signals(
         total_words = sum(len(s.get("words", [])) or len(s.get("text", "").split()) for s in window_segs)
         win_dur = max(window_end - t_start, 1.0)
         wps = total_words / win_dur
+
+        # Discard stream setup, routine onboarding, and mic testing utterances
+        if any(p.search(text) for p in anti_patterns) or any(p.search(window_text) for p in anti_patterns):
+            continue
 
         # 1. Transcript Hook Detection
         hook_match = any(p.search(text) for p in hook_patterns) or ("?" in text and len(text.split()) >= 3)
@@ -519,6 +598,8 @@ def cluster_and_deduplicate_candidates(
             "contrast": cl.get("max_contrast", 0.0),
             "heatmap_value": cl["heatmap_value"],
             "audio_spikes": sorted(list(cl["audio_spikes"])),
+            "burst_duration": anchor.get("burst_duration", 0.5),
+            "is_impulse": bool(anchor.get("is_impulse", False)),
             "reason": (
                 f"Supported by {len(sig_list)} signal(s) [{', '.join(sig_list)}]: "
                 f"{anchor.get('reason', '')}"
@@ -540,10 +621,14 @@ def cluster_and_deduplicate_candidates(
     return deduped[:target_max_pool]
 
 
-def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
+def calculate_candidate_pre_score(
+    cand: Dict[str, Any],
+    transcript_segments: Optional[List[Dict[str, Any]]] = None,
+    transcript_text: Optional[str] = None,
+) -> float:
     """Computes a deterministic, inexpensive pre-ranking score (0.0 to 100.0+)
-    for a highlight candidate using only lightweight metadata (before Whisper
-    transcription or LLM evaluation).
+    for a highlight candidate using lightweight metadata and transcript evidence
+    when available (before expensive local Whisper slicing or LLM evaluation).
 
     Distinguishes compelling moments from ordinary loud audio:
     - Multi-modal signal consensus (DUAL_SIGNAL, multi-signal clusters)
@@ -553,6 +638,14 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     - Peak volume ratio (bounded contribution: loudness alone never dominates)
     - Duration sweet spot for YouTube Shorts (22s - 40s)
     - Semantic action / climax indicators in candidate reason metadata
+    - Transcript Evidence:
+      * Anti-pattern penalties for routine stream setup, mic checks, and onboarding banter (-30.0 pts)
+      * Low-dialogue penalty for loud screams/noise bursts with minimal speech (-10.0 pts)
+      * Dialogue bonus for rich conversational density (+4.0 pts)
+      * Situational grounding bonuses for high-stakes SMP cues (+10.0 to +16.0 pts)
+      * Narrative hook & curiosity inquiry bonuses (+8.0 pts)
+      * Emotional/vocal shock marker bonuses (+6.0 pts)
+      * Penalty for meandering chat banter without stakes (-4.0 to -10.0 pts)
     """
     if not isinstance(cand, dict):
         return 0.0
@@ -626,6 +719,12 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     if strength > 1.0:
         score += min(max(0.0, (strength - 1.0) * 1.6), 10.0)
 
+    # 5b. Acoustic Burst Duration & Impulse Penalty (Distinguish momentary mic tap / click from vocal shock)
+    if bool(cand.get("is_impulse", False)):
+        score -= 6.0
+    elif float(cand.get("burst_duration", 0.5) or 0.5) >= 0.8:
+        score += 3.0
+
     # 6. Duration Sweet Spot for YouTube Shorts (22s - 40s)
     try:
         duration = float(cand.get("duration") or 0.0)
@@ -652,6 +751,84 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     if matching_kws > 0:
         score += min(matching_kws * 3.0, 9.0)
 
+    # 8. Transcript Evidence Evaluation (when dialogue context is available)
+    if transcript_text is None:
+        transcript_text = cand.get("transcript_text")
+    if transcript_text is None and transcript_segments:
+        try:
+            cs = float(cand.get("clip_start", 0.0))
+            ce = float(cand.get("clip_end", cs + 25.0))
+            w_segs = [s for s in transcript_segments if cs - 2.0 <= float(s.get("start", 0.0)) <= ce + 2.0]
+            transcript_text = " ".join(s.get("text", "") for s in w_segs)
+        except Exception:
+            transcript_text = None
+
+    if transcript_text is not None and transcript_text.strip():
+        text_lower = transcript_text.lower()
+        clean_words = [w for w in text_lower.split() if w.strip()]
+        w_count = len(clean_words)
+
+        # 8a. Stream routine & tech setup anti-pattern penalty (mic tests, greeting loops)
+        anti_pattern_matched = False
+        routine_triggers = [
+            r"\b(welcome\s+to\s+the\s+stream|thanks\s+for\s+the\s+sub|donation|reading\s+chat)\b",
+            r"\b(problems?\s+every\s+stream|every\s+stream|my\s+main\s+mic|my\s+mic|audio\s+check|can\s+you\s+hear\s+me)\b",
+            r"\b(what'?s\s+good\s+guys|hello\s+welcome|starting\s+the\s+stream|welcome\s+in)\b",
+            r"\b(test\s+test|volume\s+check|mic\s+test|mic\s+check|obs|settings)\b",
+        ]
+        for pat in routine_triggers:
+            if re.search(pat, text_lower):
+                anti_pattern_matched = True
+                score -= 30.0  # Severe penalty: routine setup is strictly unentertaining
+                break
+
+        # 8b. Low dialogue density with loud spikes: loud noise / cough / scream without substance
+        if spike_count >= 1 and w_count < 8:
+            score -= 10.0
+        elif w_count >= 15:
+            score += 4.0
+
+        # 8c. Situational Gameplay Grounding cues (from viral_detector clear_situation_cues)
+        situational_cues = [
+            "totem", "toteming", "unraided base", "raided base", "base raid", "raid",
+            "nether roof", "hearts", "heart", "lifesteal", "elytra", "wither", "mace",
+            "trap", "trapped", "bounty", "clutch", "scam", "scammed", "grief", "griefed",
+            "stealing", "stole", "crystal", "pvp", "duel", "obsidian", "bedrock", "void",
+            "drowning", "oxygen", "air pocket", "150 billion", "auction", "geometry",
+            "trident", "stasis", "pearl stasis", "hacker", "cheater"
+        ]
+        matched_cues = [c for c in situational_cues if c in text_lower]
+        if len(matched_cues) >= 2:
+            score += 16.0
+        elif len(matched_cues) == 1:
+            score += 10.0
+
+        # 8d. Dramatic Hook & Curiosity Question Indicators
+        has_inquiry = ("?" in transcript_text and w_count >= 4) or any(
+            re.search(p, text_lower) for p in [
+                r"\b(what\s+is\s+he\s+trying\s+to|what\s+is\s+that|wait\s+what|how\s+did\s+he)\b",
+                r"\b(look\s+at\s+his|no\s+way|did\s+he\s+just|he\s+literally)\b",
+            ]
+        )
+        if has_inquiry and not anti_pattern_matched:
+            score += 8.0
+
+        # 8e. Emotional / Vocal Shock Markers
+        shock_markers = [
+            "no way", "oh my god", "bro bro", "are you serious", "are you kidding",
+            "what did you do", "why did you do", "lost everything", "it's over",
+            "he hit me", "why did you hit", "what did i do"
+        ]
+        if any(sm in text_lower for sm in shock_markers) and not anti_pattern_matched:
+            score += 6.0
+
+        # 8f. Meandering off-topic chatter penalty (rambling without game stakes)
+        if w_count >= 15 and len(matched_cues) == 0 and not has_inquiry and not anti_pattern_matched:
+            if any(rt in text_lower for rt in ["handstand", "angle", "bad at it though", "offend buttons"]):
+                score -= 10.0
+            else:
+                score -= 4.0
+
     return round(score, 2)
 
 
@@ -660,6 +837,7 @@ def pre_rank_candidates(
     target_count: int = 3,
     min_separation_seconds: float = 30.0,
     verbose: bool = True,
+    transcript_segments: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Deterministically pre-ranks the full candidate pool and selects at most target_count
     distinct, high-potential candidate windows across the stream before expensive
@@ -667,6 +845,7 @@ def pre_rank_candidates(
 
     Enforces:
     - Inexpensive, deterministic scoring across all discovered candidates
+    - Transcript awareness when captions/transcripts are available
     - Coverage of high-potency moments throughout the entire timeline (not just the start)
     - Anti-cannibalization temporal separation between selected clips
     - Strict target_count ceiling (never exceeds target_count)
@@ -692,12 +871,20 @@ def pre_rank_candidates(
     if not valid_cands:
         return []
 
-    # Compute pre-score for each candidate
+    # Compute pre-score for each candidate (considering transcript context if available)
     scored_cands = []
     for cand in valid_cands:
-        p_score = calculate_candidate_pre_score(cand)
+        cs = float(cand.get("clip_start", 0.0))
+        ce = float(cand.get("clip_end", cs + 25.0))
+        cand_text = cand.get("transcript_text")
+        if cand_text is None and transcript_segments:
+            w_segs = [s for s in transcript_segments if cs - 2.0 <= float(s.get("start", 0.0)) <= ce + 2.0]
+            cand_text = " ".join(s.get("text", "") for s in w_segs)
+        p_score = calculate_candidate_pre_score(cand, transcript_segments=transcript_segments, transcript_text=cand_text)
         c_copy = dict(cand)
         c_copy["pre_score"] = p_score
+        if cand_text:
+            c_copy["transcript_text"] = cand_text
         scored_cands.append(c_copy)
 
     # Sort deterministically:
@@ -744,15 +931,23 @@ def pre_rank_candidates(
             reason = str(c.get("reason", ""))
             if len(reason) > 55:
                 reason = reason[:52] + "..."
+            t_snippet = str(c.get("transcript_text", "")).strip()
+            if t_snippet:
+                snippet_clean = re.sub(r"\s+", " ", t_snippet)
+                if len(snippet_clean) > 36:
+                    snippet_clean = snippet_clean[:33] + "..."
+                snippet_str = f" | Spoken: \"{snippet_clean}\""
+            else:
+                snippet_str = ""
             print(
                 f"  #{rank:02d} | {_fmt(cs)} -> {_fmt(ce)} ({cs:6.1f}s-{ce:6.1f}s) | "
                 f"Score: {sc:5.1f} | Sigs: {len(sigs)} | Spikes: {spikes} | "
-                f"Vol: {st:4.1f}x | Contrast: {ct:4.1f}x | {reason}"
+                f"Vol: {st:4.1f}x | Contrast: {ct:4.1f}x{snippet_str} | {reason}"
             )
         print("=" * 80)
 
     if len(valid_cands) <= target_count:
-        final_few = sorted(valid_cands, key=lambda c: float(c.get("clip_start", 0.0)))
+        final_few = sorted(scored_cands, key=lambda c: float(c.get("clip_start", 0.0)))
         if verbose:
             print(f"  [Candidate Pre-Ranking Selection] Pool ({len(final_few)}) <= limit ({target_count}). All passed to evaluation.\n")
         return final_few

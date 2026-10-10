@@ -422,5 +422,231 @@ class TestIngestionFormatRobustness(unittest.TestCase):
         self.assertLess(scored_ramb["viral_score"], 75.0)
 
 
+class TestTranscriptAwareDiscoveryAndTitleIntegrity(unittest.TestCase):
+    """Regression tests for transcript-aware ranking, single-signal bounding,
+    accurate title generation, and streams without captions.
+    """
+
+    def test_transcript_aware_preranking_deprioritizes_routine_setup_and_prioritizes_gameplay_cues(self):
+        """Verifies that pre-ranking prioritizes narrative gameplay cues over louder mic setup noise."""
+        from candidate_discovery import pre_rank_candidates
+
+        # Candidate 1: 08:36 mic setup (high volume ratio 4.5x, but routine technical issues)
+        cand_setup = {
+            "clip_start": 506.0,
+            "clip_end": 534.0,
+            "peak_time": 516.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 4.5,
+            "strength": 4.5,
+            "contrast": 3.0,
+            "max_contrast": 3.0,
+            "audio_spikes": [516.0],
+            "burst_duration": 0.4,
+            "is_impulse": False,
+        }
+
+        # Candidate 2: Genuine gameplay clutch/investigation (moderate volume 2.6x, but high-stakes Minecraft SMP cues)
+        cand_gameplay = {
+            "clip_start": 1200.0,
+            "clip_end": 1228.0,
+            "peak_time": 1210.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 2.6,
+            "strength": 2.6,
+            "contrast": 1.8,
+            "max_contrast": 1.8,
+            "audio_spikes": [1210.0],
+            "burst_duration": 1.2,
+            "is_impulse": False,
+        }
+
+        # Candidate 3: Rambling inventory banter (low volume ratio 2.5x, 0 cues)
+        cand_banter = {
+            "clip_start": 1558.0,
+            "clip_end": 1586.0,
+            "peak_time": 1568.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 2.5,
+            "strength": 2.5,
+            "contrast": 1.5,
+            "max_contrast": 1.5,
+            "audio_spikes": [1568.0],
+            "burst_duration": 0.5,
+            "is_impulse": False,
+        }
+
+        transcript_segments = [
+            {"start": 506.0, "end": 530.0, "text": "Why do I feel like I always have problems every stream? Let's see. My main mic is lagging."},
+            {"start": 1200.0, "end": 1225.0, "text": "Wait did he find an unraided base? Look at how many totems and hearts he has, this is insane!"},
+            {"start": 1558.0, "end": 1585.0, "text": "You need to press your inventory and offend buttons. Y'all want me to do a handstand? I don't have a good angle."},
+        ]
+
+        # Pre-ranking with target_count=2 (forces pre-ranking to select the 2 best out of 3)
+        ranked = pre_rank_candidates([cand_setup, cand_gameplay, cand_banter], target_count=2, transcript_segments=transcript_segments)
+
+        self.assertEqual(len(ranked), 2)
+        selected_starts = [c["clip_start"] for c in ranked]
+        # Candidate 2 (gameplay cue) and Candidate 3 (banter) are kept; Candidate 1 (setup) is eliminated
+        self.assertIn(1200.0, selected_starts)
+        self.assertNotIn(506.0, selected_starts, "Routine mic setup candidate must be eliminated during pre-ranking")
+
+        # Setup candidate must receive routine setup penalty in pre_score
+        from candidate_discovery import calculate_candidate_pre_score
+        score_setup = calculate_candidate_pre_score(cand_setup, transcript_segments=transcript_segments)
+        score_gameplay = calculate_candidate_pre_score(cand_gameplay, transcript_segments=transcript_segments)
+        self.assertLess(score_setup, 20.0, "Setup/mic test should be heavily penalized in pre-ranking")
+        self.assertGreater(score_gameplay, 50.0, "Gameplay clutch inquiry should score high in pre-ranking")
+
+    def test_single_signal_audio_candidates_not_assumed_entertaining_and_bounded(self):
+        """Verifies single audio spike is bounded and does not outrank corroborated dual-signal candidates."""
+        from candidate_discovery import calculate_candidate_pre_score
+
+        # Candidate with single audio spike (no transcript, no heatmap)
+        single_cand = {
+            "signals": ["audio_spike"],
+            "type": "AUDIO_ONLY",
+            "max_strength": 5.0,
+            "strength": 5.0,
+            "contrast": 4.0,
+            "max_contrast": 4.0,
+            "audio_spikes": [10.0],
+            "is_impulse": False,
+        }
+        score_single = calculate_candidate_pre_score(single_cand)
+        # Bounded pre-score
+        self.assertLessEqual(score_single, 36.0)
+
+        # Impulse pop (e.g. mic tap / desk hit < 0.15s)
+        impulse_cand = {
+            "signals": ["audio_spike"],
+            "type": "AUDIO_ONLY",
+            "max_strength": 5.0,
+            "strength": 5.0,
+            "contrast": 4.0,
+            "max_contrast": 4.0,
+            "audio_spikes": [10.0],
+            "is_impulse": True,
+        }
+        score_impulse = calculate_candidate_pre_score(impulse_cand)
+        self.assertLess(score_impulse, score_single, "Impulse mic tap must score lower than sustained vocal burst")
+
+        # Multi-signal candidate (audio spike + transcript hook or heatmap peak)
+        dual_cand = {
+            "signals": ["audio_spike", "transcript_hook"],
+            "type": "DUAL_SIGNAL",
+            "max_strength": 3.0,
+            "strength": 3.0,
+            "contrast": 2.0,
+            "max_contrast": 2.0,
+            "audio_spikes": [10.0],
+            "is_impulse": False,
+        }
+        score_dual = calculate_candidate_pre_score(dual_cand)
+        self.assertGreater(score_dual, score_single, "Corroborated dual-signal must outrank single loud spike")
+
+    def test_unsupported_titles_rejected_and_dynamic_titles_grounded_in_transcript(self):
+        """Verifies unsupported clickbait is rejected and titles are dynamically grounded in dialogue."""
+        from title_generator import verify_title_semantic_accuracy, generate_event_aware_titles
+
+        # Generic safe claim without context must be rejected
+        unsupported_title = "He Thought He Was Safe... Then This Happened 💀"
+        mic_transcript = "Why do I feel like I always have problems every stream? Let's see. My main mic."
+        is_valid_safe, _ = verify_title_semantic_accuracy(unsupported_title, mic_transcript)
+        self.assertFalse(is_valid_safe)
+
+        # Mistake claim without context must be rejected
+        unsupported_mistake = "This Mistake Cost Him Everything In 10 Seconds 💀"
+        is_valid_mistake, _ = verify_title_semantic_accuracy(unsupported_mistake, mic_transcript)
+        self.assertFalse(is_valid_mistake)
+
+        # When context actually contains safety/danger, it is accepted
+        safe_transcript = "I thought I was completely safe in this bunker, but look who is outside!"
+        is_valid_grounded, _ = verify_title_semantic_accuracy(unsupported_title, safe_transcript)
+        self.assertTrue(is_valid_grounded)
+
+        # Dynamic title generation for handstand / inventory banter
+        handstand_transcript = (
+            "You need to press your inventory and offend buttons. "
+            "Why am I bad at it though? Do it. Y'all want me to do that handstand? I don't have a good angle."
+        )
+        best_title, title_candidates, event_data = generate_event_aware_titles(
+            transcript_text=handstand_transcript,
+            visual_context="",
+            used_titles=[],
+        )
+        self.assertTrue(len(title_candidates) >= 3)
+        candidate_titles = [c["title"] if isinstance(c, dict) else str(c) for c in title_candidates]
+        # None of the titles should be the generic static phantom title
+        self.assertNotIn(unsupported_title, candidate_titles)
+        # Titles must reference real elements or dialogue
+        combined_titles = " ".join(candidate_titles).lower()
+        self.assertTrue(
+            "handstand" in combined_titles or "inventory" in combined_titles or "angle" in combined_titles or "stream" in combined_titles or "why" in combined_titles
+        )
+
+        # Deduplication using used_titles
+        best_title_2, title_candidates_2, _ = generate_event_aware_titles(
+            transcript_text=handstand_transcript,
+            visual_context="",
+            used_titles=[best_title],
+        )
+        self.assertNotEqual(best_title_2, best_title)
+
+    def test_stream_with_unavailable_captions_falls_back_gracefully(self):
+        """Verifies pipeline functions safely without crashing when captions/subtitles are completely unavailable."""
+        from candidate_discovery import pre_rank_candidates
+        from llm_curator import score_candidate_locally
+
+        cands = [
+            {
+                "clip_start": 100.0,
+                "clip_end": 128.0,
+                "peak_time": 114.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "max_strength": 3.5,
+                "strength": 3.5,
+                "contrast": 2.2,
+                "max_contrast": 2.2,
+                "audio_spikes": [114.0],
+                "spike_count": 1,
+            },
+            {
+                "clip_start": 200.0,
+                "clip_end": 228.0,
+                "peak_time": 214.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "max_strength": 2.8,
+                "strength": 2.8,
+                "contrast": 1.5,
+                "max_contrast": 1.5,
+                "audio_spikes": [214.0],
+                "spike_count": 1,
+            },
+        ]
+
+        # Case 1: transcript_segments is None
+        ranked_none = pre_rank_candidates(cands, target_count=2, transcript_segments=None)
+        self.assertEqual(len(ranked_none), 2)
+        self.assertGreater(ranked_none[0]["pre_score"], 0)
+
+        # Case 2: transcript_segments is empty list []
+        ranked_empty = pre_rank_candidates(cands, target_count=2, transcript_segments=[])
+        self.assertEqual(len(ranked_empty), 2)
+        self.assertGreater(ranked_empty[0]["pre_score"], 0)
+
+        # Local scoring fallback with empty transcript
+        scored = score_candidate_locally(cands[0], transcript_segments=[])
+        self.assertIn("viral_score", scored)
+        self.assertIn("standalone_score", scored)
+        self.assertIn("title_candidates", scored)
+        self.assertTrue(len(scored["title_candidates"]) >= 1)
+
+
 if __name__ == "__main__":
     unittest.main()

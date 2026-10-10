@@ -892,6 +892,7 @@ def score_candidate_locally(
     channel_prof: Optional[Dict[str, Any]] = None,
     default_tags: Optional[List[str]] = None,
     default_hashtags: str = "#DrDonut #Minecraft #Shorts",
+    used_titles: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Scores a single candidate using the Empirical Heuristic Engine (100% free, local)."""
     default_tags = default_tags or ["DrDonut", "Minecraft", "Lifesteal", "Shorts"]
@@ -945,6 +946,7 @@ def score_candidate_locally(
     best_t, t_cands, ev_data = generate_event_aware_titles(
         transcript_text=refined_text,
         visual_context=cand.get("reason", ""),
+        used_titles=used_titles,
     )
 
     final_start, final_end = refine_clip_boundaries(
@@ -1124,6 +1126,7 @@ def evaluate_and_refine_candidates(
 
     # Step 1: PRIMARY LOCAL SCORING for all valid candidates
     locally_evaluated: List[Dict[str, Any]] = []
+    used_batch_titles: List[str] = []
     for cand in valid_candidates:
         cand_scored = score_candidate_locally(
             cand=cand,
@@ -1131,7 +1134,10 @@ def evaluate_and_refine_candidates(
             channel_prof=channel_prof,
             default_tags=default_tags,
             default_hashtags=default_hashtags,
+            used_titles=used_batch_titles,
         )
+        if cand_scored.get("title") and cand_scored["title"] not in used_batch_titles:
+            used_batch_titles.append(cand_scored["title"])
         locally_evaluated.append(cand_scored)
 
     # Sort locally evaluated candidates descending by viral score

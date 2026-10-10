@@ -289,11 +289,26 @@ def detect_audio_peaks(
         local_slice = rms[max(0, idx - w_half):min(len(rms), idx + w_half)]
         local_mean = float(np.mean(local_slice)) if len(local_slice) > 0 else avg_rms
         contrast = float(p_rms / max(1e-6, local_mean))
+
+        # Measure duration of elevated energy around the peak (frames >= 1.4x avg_rms)
+        # Speech and shouts sustain energy across multiple syllables (> 0.25s),
+        # whereas isolated mic bumps, clicks, or coughs are short impulses (< 0.15s).
+        left = idx
+        while left > 0 and rms[left - 1] >= 1.4 * avg_rms and (idx - left) < 50:
+            left -= 1
+        right = idx
+        while right < len(rms) - 1 and rms[right + 1] >= 1.4 * avg_rms and (right - idx) < 50:
+            right += 1
+        burst_dur = round(float((right - left + 1) * hop_length / sample_rate), 2)
+        is_impulse = burst_dur < 0.15
+
         detailed_peaks.append({
             "time": round(t, 2),
             "ratio": round(ratio, 2),
             "contrast": round(contrast, 2),
             "rms": round(p_rms, 4),
+            "burst_duration": burst_dur,
+            "is_impulse": is_impulse,
         })
 
     return detailed_peaks
