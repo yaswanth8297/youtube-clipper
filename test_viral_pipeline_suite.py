@@ -841,6 +841,95 @@ class TestTranscriptAwareDiscoveryAndTitleIntegrity(unittest.TestCase):
         self.assertEqual([c["clip_start"] for c in top_3], [c["clip_start"] for c in top_3_repeat])
         self.assertEqual([c["pre_score"] for c in top_3], [c["pre_score"] for c in top_3_repeat])
 
+    def test_visual_evidence_reaction_titles_prevent_fabricated_combat_or_discovery(self):
+        """Regression test verifying titles cannot claim combat/fight or first-person discovery during meme reactions."""
+        from title_generator import verify_title_semantic_accuracy, generate_event_titles_heuristic
+
+        # Scenario 1: Streamer reads Discord text advice about inventory and totems
+        discord_transcript = (
+            ">> Yeah, it's so easy. Uh, you're way too long in your inventory. "
+            "It slows down your gameplay a lot. Look at Kirby or Gobber. They're entering your inventory "
+            "and pressing their off in your totem button instantly without thinking. You're not confident enough in your toteming."
+        )
+        # Attempting combat title without combat action
+        combat_title = "When Totem Hotkeys Decide The Whole Fight ⚡"
+        valid, violations = verify_title_semantic_accuracy(
+            title=combat_title,
+            transcript_text=discord_transcript,
+        )
+        self.assertFalse(valid, "Title claiming combat/fight must be rejected when only text advice is read")
+        self.assertTrue(any("Combat" in v or "Fight" in v for v in violations))
+
+        # Generator must produce reaction/advice-grounded options instead of combat fight titles
+        cands = generate_event_titles_heuristic(
+            event_data={"category": "GENERAL_GAMEPLAY"},
+            transcript_text=discord_transcript + " #stream-memes discord",
+        )
+        cand_titles = [c["title"] if isinstance(c, dict) else str(c) for c in cands]
+        self.assertNotIn("When Totem Hotkeys Decide The Whole Fight ⚡", cand_titles)
+        self.assertTrue(any("Truth" in t or "Advice" in t or "Controls" in t for t in cand_titles))
+
+        # Scenario 2: Streamer watching someone else's TikTok video about nether roof
+        reaction_transcript = (
+            "What is this? A little bit ago, I saw this video of people trying to get rich on the Nether roof. "
+            "And in the video, he came across multiple raided bases. And I want to know if it's possible to actually "
+            "find an unrated base on the Nether roof. We are watching this video."
+        )
+        first_person_title = "He Found An Unraided Base On The Nether Roof! 🔥"
+        valid_fp, violations_fp = verify_title_semantic_accuracy(
+            title=first_person_title,
+            transcript_text=reaction_transcript,
+        )
+        self.assertFalse(valid_fp, "Must reject first-person discovery claim when clip is watching third-party video")
+        self.assertTrue(any("Found An Unraided Base" in v for v in violations_fp))
+
+    def test_weak_conversational_opening_hook_scored_below_floor(self):
+        """Verifies rambling conversational openings score Hook <= 9.0/20 and fail Scroll-Stop Gate."""
+        from viral_detector import calculate_heuristic_viral_score
+
+        # Actual Candidate 1 opening: conversational rambling about TikTok and inventory
+        cand1_text = (
+            "This is not Pedro Tik Tok, in case y'all didn't know. I saw a bunch of creators commenting. "
+            "I'm way too long in my inventory. It slows down my gameplay."
+        )
+        res1 = calculate_heuristic_viral_score(cand1_text, duration=35.0)
+        self.assertLess(res1["breakdown"]["hook_strength"], 12.0, "Conversational opening must not meet 12.0 hook floor")
+        self.assertFalse(res1["scroll_stop_worthy"], "Candidate 1 must fail scroll-stop gate")
+
+        # Actual Candidate 2 opening: rambling external video mention
+        cand2_text = (
+            "videos. I tested forgotten metas on SMPP to see if they're good again. Okay. "
+            "That was loud. They clipped your live stream maybe."
+        )
+        res2 = calculate_heuristic_viral_score(cand2_text, duration=35.0)
+        self.assertLess(res2["breakdown"]["hook_strength"], 12.0)
+        self.assertFalse(res2["scroll_stop_worthy"])
+
+    def test_zero_approved_clips_when_evidence_insufficient(self):
+        """Verifies Quality Gate returns 0 approved clips when real stream candidates lack viral evidence."""
+        from llm_curator import evaluate_and_refine_candidates
+
+        # 3 candidate segments mimicking the meme review stream
+        segments = [
+            {"start": 1558.0, "end": 1595.0, "text": "This is not Pedro TikTok... you're too long in your inventory reading memes."},
+            {"start": 1791.0, "end": 1828.0, "text": "videos I tested forgotten metas... what is this claude mod on discord."},
+            {"start": 1958.0, "end": 1998.0, "text": "I saw this video of people trying to find a base on nether roof."},
+        ]
+        cands = [
+            {"start": 1558.0, "end": 1595.0, "max_strength": 6.4, "contrast": 3.6, "candidate_id": 1},
+            {"start": 1791.0, "end": 1828.0, "max_strength": 11.4, "contrast": 4.3, "candidate_id": 2},
+            {"start": 1958.0, "end": 1998.0, "max_strength": 15.6, "contrast": 7.3, "candidate_id": 3},
+        ]
+
+        approved = evaluate_and_refine_candidates(
+            transcript_segments=segments,
+            candidates=cands,
+            api_key=None,
+            min_score=75.0,
+            top_k=3,
+        )
+        self.assertEqual(len(approved), 0, "All 3 candidates must be rejected; zero approved clips allowed on insufficient evidence")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,6 +334,24 @@ def verify_title_semantic_accuracy(
         if not has_ls:
             violations.append("Title claims 'Lifesteal' but clip contains no lifesteal context.")
 
+    # 21. Fight / Battle claim ("decide the whole fight", "in the middle of battle", "duel", "fight")
+    if any(fc in title_lower for fc in ["fight", "battle", "duel"]):
+        has_combat = any(
+            c in full_context
+            for c in ["fight", "fighting", "battle", "duel", "pvp", "combat", "sword", "hitting", "damage", "attack", "versus", "vs"]
+        )
+        if not has_combat:
+            violations.append("Title claims combat stakes ('Fight'/'Battle'/'Duel') but clip contains no combat, duel, or PvP action context.")
+
+    # 22. Unraided Base Discovery claim ("he found an unraided base")
+    if "found an unraided base" in title_lower or "finding an unraided base" in title_lower:
+        has_first_person_find = (
+            ("found" in full_context or "unraided" in full_context)
+            and not any(r in full_context for r in ["video of people", "saw this video", "watching", "tiktok", "tik tok"])
+        )
+        if not has_first_person_find:
+            violations.append("Title claims first-person base discovery ('Found An Unraided Base') but clip is reacting to third-party video content.")
+
     return (len(violations) == 0), violations
 
 
@@ -802,19 +820,38 @@ def generate_event_titles_heuristic(
         raw_sentences = [s.strip() for s in re.split(r"[.!?\n]", t_clean) if s.strip()]
         questions = [s for s in raw_sentences if any(s.lower().startswith(w) for w in ["why", "what", "how", "who", "where", "is", "can", "do y'all", "did"])]
 
-        # 2. Specific situation keywords in text
+        # 2. Reaction / external review cues in text
+        is_reaction = any(r in t_lower for r in [
+            "video of people", "saw this video", "tiktok", "tik tok", "discord",
+            "chat said", "commenting on this", "clip", "clipped", "stream-memes", "watching"
+        ])
+
+        # 3. Specific situation keywords in text
         if "unraided base" in t_lower or "nether roof" in t_lower:
-            title_options.extend([
-                "He Found An Unraided Base On The Nether Roof! 🔥",
-                "The Unraided Base Discovery Nobody Expected 👀",
-                "Finding An Unraided Base In Minecraft SMP 💀",
-            ])
-        elif "craft" in t_lower or "crafting" in t_lower:
+            if is_reaction:
+                title_options.extend([
+                    "Is An Unraided Base On The Nether Roof Even Possible? 👀",
+                    "Reacting To An Unraided Base Discovery Video 💀",
+                    "Can You Actually Find Bases On The Nether Roof? 🔥",
+                ])
+            else:
+                title_options.extend([
+                    "He Found An Unraided Base On The Nether Roof! 🔥",
+                    "The Unraided Base Discovery Nobody Expected 👀",
+                    "Finding An Unraided Base In Minecraft SMP 💀",
+                ])
+        elif "craft" in t_lower or "crafting" in t_lower or "mod" in t_lower:
             if any("what is he trying to craft" in q.lower() for q in questions):
                 title_options.extend([
                     "What Is He Actually Trying To Craft Here? 💀",
                     "Nobody Could Figure Out What He Was Crafting 👀",
                     "Wait... What Is He Trying To Craft? 😭",
+                ])
+            elif "mod" in t_lower or "claude" in t_lower:
+                title_options.extend([
+                    "Viewer Asked An AI To Code An Illegal Minecraft Mod 💀",
+                    "Would This Minecraft Inventory Mod Be Cheating? 👀",
+                    "The Most Controversial Minecraft Mod Suggestion 😭",
                 ])
             else:
                 title_options.extend([
@@ -845,11 +882,24 @@ def generate_event_titles_heuristic(
                         "The Most Emergency Totem Pop On Stream 😱",
                     ])
                 elif any(inv in t_lower for inv in ["inventory", "buttons", "mind", "off"]):
-                    title_options.extend([
-                        "When Totem Hotkeys Decide The Whole Fight ⚡",
-                        "Rapid Inventory Swaps In The Middle Of Battle 👀",
-                        "He Struggled With Basic Inventory Controls 😭",
-                    ])
+                    if is_reaction:
+                        title_options.extend([
+                            "The Brutal Truth About Totem Hotkeys In Minecraft 💀",
+                            "Viewer Calls Out His Totem Keybind Habits On Stream 💀",
+                            "He Struggled With Basic Inventory Controls 😭",
+                        ])
+                    elif any(c in t_lower for c in ["fight", "battle", "pvp", "sword", "duel"]):
+                        title_options.extend([
+                            "When Totem Hotkeys Decide The Whole Fight ⚡",
+                            "Rapid Inventory Swaps In The Middle Of Battle 👀",
+                            "He Struggled With Basic Inventory Controls 😭",
+                        ])
+                    else:
+                        title_options.extend([
+                            "When Totem Hotkey Speed Decides Everything ⚡",
+                            "He Struggled With Basic Inventory Controls 😭",
+                            "When You Forget Which Buttons Do What In Game 💀",
+                        ])
                 else:
                     title_options.extend([
                         "When Totem Timing Decides Everything In Minecraft ⚡",
