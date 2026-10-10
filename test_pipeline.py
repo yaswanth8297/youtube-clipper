@@ -507,14 +507,22 @@ def run_pipeline(
     audio_peaks = detect_audio_peaks(
         audio_path,
         threshold_factor=threshold_factor,
-        min_gap_seconds=min_gap_seconds,
+        min_gap_seconds=15.0,
         min_start_time=effective_skip_intro,
+        return_details=True,
     )
     t_audio_analysis = time.time() - t_aa0
 
     print(f"  Detected {len(audio_peaks)} distinct volume spike(s) after {effective_skip_intro:.0f}s:")
-    for idx, t in enumerate(audio_peaks[:10], start=1):
-        print(f"    {idx}. {format_timestamp(t)} ({t:6.2f}s)")
+    for idx, p in enumerate(audio_peaks[:10], start=1):
+        if isinstance(p, dict):
+            t_val = float(p.get("time", 0.0))
+            r_val = float(p.get("ratio", 2.5))
+            c_val = float(p.get("contrast", 2.0))
+            print(f"    {idx}. {format_timestamp(t_val)} ({t_val:6.2f}s | {r_val:.1f}x baseline | {c_val:.1f}x local contrast)")
+        else:
+            t_val = float(p)
+            print(f"    {idx}. {format_timestamp(t_val)} ({t_val:6.2f}s)")
     if len(audio_peaks) > 10:
         print(f"    ... and {len(audio_peaks) - 10} more across the timeline.")
     print()
@@ -543,15 +551,25 @@ def run_pipeline(
                 "reason": f"Audience engagement heatmap peak ({hp.get('value', 0.8):.2f})",
             })
 
-        # Signal 2: Audio energy spikes
+        # Signal 2: Audio energy spikes with dynamic volume ratio and onset contrast
         for ap in audio_peaks:
+            if isinstance(ap, dict):
+                ap_time = float(ap.get("time", 0.0))
+                ap_ratio = float(ap.get("ratio", 2.5))
+                ap_contrast = float(ap.get("contrast", 2.0))
+            else:
+                ap_time = float(ap)
+                ap_ratio = 2.5
+                ap_contrast = 2.0
+
             raw_signals.append({
                 "signal": SIGNAL_AUDIO_SPIKE,
-                "clip_start": max(0.0, ap - 10.0),
-                "clip_end": min(total_duration, ap + 18.0),
-                "strength": 0.85,
-                "audio_peak_time": ap,
-                "reason": f"Audio volume/scream spike at {ap:.1f}s",
+                "clip_start": max(0.0, ap_time - 10.0),
+                "clip_end": min(total_duration, ap_time + 18.0),
+                "strength": round(ap_ratio, 2),
+                "contrast": round(ap_contrast, 2),
+                "audio_peak_time": ap_time,
+                "reason": f"Audio volume/scream spike ({ap_ratio:.1f}x baseline, {ap_contrast:.1f}x contrast at {ap_time:.1f}s)",
             })
 
         # Signal 3-6: YouTube captions & dialogue/curiosity triggers

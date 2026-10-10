@@ -995,8 +995,244 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                                         top_starts = [c["clip_start"] for c in cands_evaluated]
                                         self.assertIn(100.0 + (25 * 80.0), top_starts)
 
+    # 39. Full-Timeline Ranking & Diagnostics: Differentiated scores span stream, not early minutes
+    def test_39_pre_rank_diagnostics_and_full_timeline_ranking(self):
+        from candidate_discovery import pre_rank_candidates, calculate_candidate_pre_score
+
+        # Create 39 candidates across 7-hour stream
+        candidates = []
+        # Minutes 4-6: Early stream, isolated spikes, flat noise
+        for i in range(5):
+            candidates.append({
+                "clip_start": 240.0 + (i * 30.0),
+                "clip_end": 268.0 + (i * 30.0),
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [250.0 + (i * 30.0)],
+                "strength": 2.6,
+                "contrast": 1.2,
+                "reason": f"Early stream audio spike #{i}",
+            })
+
+        # Hour 1.5 - 2.5: Mid-stream action, moderate contrast
+        for i in range(15):
+            candidates.append({
+                "clip_start": 5400.0 + (i * 200.0),
+                "clip_end": 5430.0 + (i * 200.0),
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [5410.0 + (i * 200.0), 5420.0 + (i * 200.0)],
+                "strength": 3.8,
+                "contrast": 2.4,
+                "reason": f"Mid-stream fight #{i}",
+            })
+
+        # Hour 3.5 - 5.5: Major climax events with multi-spikes and high contrast
+        late_climaxes = [
+            {
+                "clip_start": 12600.0,
+                "clip_end": 12630.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [12605.0, 12615.0, 12625.0],
+                "heatmap_value": 0.85,
+                "strength": 6.5,
+                "contrast": 4.5,
+                "reason": "Audience replay peak aligned with 3 spikes in massive PvP clutch",
+            },
+            {
+                "clip_start": 16200.0,
+                "clip_end": 16232.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "narrative_climax"],
+                "audio_spikes": [16208.0, 16218.0, 16228.0],
+                "strength": 7.0,
+                "contrast": 4.8,
+                "reason": "Unexpected bounty hunter ambush twist and screaming reaction",
+            },
+            {
+                "clip_start": 19800.0,
+                "clip_end": 19830.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "transcript_hook"],
+                "audio_spikes": [19805.0, 19815.0, 19825.0, 19828.0],
+                "strength": 6.2,
+                "contrast": 4.0,
+                "reason": "High stakes totem pop and clutch screaming climax",
+            },
+        ]
+        candidates.extend(late_climaxes)
+
+        # Remaining filler candidates across stream
+        for i in range(16):
+            candidates.append({
+                "clip_start": 8000.0 + (i * 250.0),
+                "clip_end": 8030.0 + (i * 250.0),
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [8010.0 + (i * 250.0)],
+                "strength": 3.0,
+                "contrast": 1.4,
+                "reason": f"Exploration spike #{i}",
+            })
+
+        self.assertEqual(len(candidates), 39)
+
+        # Pre-rank
+        selected = pre_rank_candidates(candidates, target_count=3, verbose=True)
+        self.assertEqual(len(selected), 3)
+
+        selected_starts = [c["clip_start"] for c in selected]
+        # Must select the 3 late climaxes spanning hours 3.5 - 5.5
+        self.assertIn(12600.0, selected_starts)
+        self.assertIn(16200.0, selected_starts)
+        self.assertIn(19800.0, selected_starts)
+
+        # None of the minutes 4-6 moments should be selected
+        for i in range(5):
+            self.assertNotIn(240.0 + (i * 30.0), selected_starts)
+
+    # 40. Compelling Moments vs Ordinary Loud Audio: Loudness alone cannot dominate
+    def test_40_pre_ranking_distinguishes_compelling_moments_from_ordinary_loud_audio(self):
+        from candidate_discovery import calculate_candidate_pre_score
+
+        # Candidate A: Ordinary loud audio (high volume, but flat contrast, 1 spike, no event)
+        flat_loud_cand = {
+            "clip_start": 500.0,
+            "clip_end": 530.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "audio_spikes": [510.0],
+            "strength": 8.5,  # Very high volume
+            "contrast": 1.1,  # Flat drone / steady background music
+            "reason": "Loud background sound",
+        }
+
+        # Candidate B: Dynamic compelling climax (moderate volume, but sharp burst, 3 spikes, clutch event)
+        compelling_cand = {
+            "clip_start": 7200.0,
+            "clip_end": 7230.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "audio_spikes": [7205.0, 7215.0, 7225.0],  # 3 reaction spikes
+            "strength": 4.5,  # Moderate volume
+            "contrast": 3.8,  # Sharp burst over quiet baseline
+            "reason": "Sudden screaming reaction in clutch duel",
+        }
+
+        score_a = calculate_candidate_pre_score(flat_loud_cand)
+        score_b = calculate_candidate_pre_score(compelling_cand)
+
+        # Candidate B must score significantly higher than flat loud Candidate A
+        self.assertGreater(score_b, score_a)
+        # Margin should be at least 15 points
+        self.assertGreater(score_b - score_a, 15.0)
+
+    # 41. Deterministic Tie-Breaking: Consistent across runs, prioritizes contrast and strength
+    def test_41_pre_ranking_deterministic_tie_breaking(self):
+        from candidate_discovery import pre_rank_candidates
+
+        cands = [
+            {
+                "clip_start": 100.0,
+                "clip_end": 130.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [110.0],
+                "strength": 3.0,
+                "contrast": 1.5,
+                "reason": "Moment A",
+            },
+            {
+                "clip_start": 200.0,
+                "clip_end": 230.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [210.0],
+                "strength": 4.0,  # Higher strength
+                "contrast": 2.2,  # Higher contrast
+                "reason": "Moment B",
+            },
+            {
+                "clip_start": 300.0,
+                "clip_end": 330.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [310.0],
+                "strength": 3.0,
+                "contrast": 1.5,
+                "reason": "Moment C",
+            },
+        ]
+
+        run_1 = pre_rank_candidates(cands, target_count=2, verbose=False)
+        run_2 = pre_rank_candidates(cands, target_count=2, verbose=False)
+
+        # 100% deterministic across multiple runs
+        self.assertEqual([c["clip_start"] for c in run_1], [c["clip_start"] for c in run_2])
+        # Higher contrast/strength Moment B must be selected
+        starts = [c["clip_start"] for c in run_1]
+        self.assertIn(200.0, starts)
+
+    # 42. Temporal Diversity: Spans stream and avoids redundant clusters
+    def test_42_pre_ranking_temporal_diversity_spans_stream(self):
+        from candidate_discovery import pre_rank_candidates
+
+        # 4 high-scoring moments at 30m, 1h15m, 2h45m, 4h10m
+        stream_moments = [
+            {
+                "clip_start": 1800.0,
+                "clip_end": 1830.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [1805.0, 1815.0, 1825.0],
+                "strength": 6.0,
+                "contrast": 3.5,
+                "reason": "Climax 1",
+            },
+            {
+                "clip_start": 4500.0,
+                "clip_end": 4530.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [4505.0, 4515.0, 4525.0],
+                "strength": 6.5,
+                "contrast": 4.0,
+                "reason": "Climax 2",
+            },
+            {
+                "clip_start": 9900.0,
+                "clip_end": 9930.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [9905.0, 9915.0, 9925.0],
+                "strength": 7.0,
+                "contrast": 4.5,
+                "reason": "Climax 3",
+            },
+            {
+                "clip_start": 15000.0,
+                "clip_end": 15030.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [15005.0, 15015.0, 15025.0],
+                "strength": 6.8,
+                "contrast": 4.2,
+                "reason": "Climax 4",
+            },
+        ]
+
+        selected = pre_rank_candidates(stream_moments, target_count=3, min_separation_seconds=60.0, verbose=False)
+        self.assertEqual(len(selected), 3)
+
+        # Verify all selected candidates are separated by >= 60 seconds
+        starts = sorted([c["clip_start"] for c in selected])
+        for i in range(len(starts) - 1):
+            self.assertGreaterEqual(starts[i + 1] - starts[i], 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

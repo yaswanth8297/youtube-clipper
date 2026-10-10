@@ -1,7 +1,7 @@
 import os
 import shutil
 import subprocess
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -180,7 +180,8 @@ def detect_audio_peaks(
     min_gap_seconds: float = 30.0,
     sample_rate: int = 11025,
     min_start_time: float = 0.0,
-) -> List[float]:
+    return_details: bool = False,
+) -> Union[List[float], List[Dict[str, Any]]]:
     """Calculate RMS energy and identify significant audio spikes.
 
     The original implementation loaded the complete audio waveform with
@@ -250,6 +251,7 @@ def detect_audio_peaks(
     ]
 
     selected_timestamps: List[float] = []
+    selected_indices: List[int] = []
 
     for idx in candidate_indices:
         # Use the start of the RMS frame as the timestamp. This is close to
@@ -264,12 +266,34 @@ def detect_audio_peaks(
             for selected_time in selected_timestamps
         ):
             selected_timestamps.append(t)
+            selected_indices.append(int(idx))
 
-    selected_timestamps.sort()
+    # Sort selected peaks chronologically
+    order = np.argsort(selected_timestamps)
+    sorted_timestamps = [selected_timestamps[i] for i in order]
+    sorted_indices = [selected_indices[i] for i in order]
 
     print(
         f"[audio_detector] Analysis complete: "
-        f"{len(rms)} RMS frames, {len(selected_timestamps)} peaks selected"
+        f"{len(rms)} RMS frames, {len(sorted_timestamps)} peaks selected"
     )
 
-    return [round(t, 2) for t in selected_timestamps]
+    if not return_details:
+        return [round(t, 2) for t in sorted_timestamps]
+
+    w_half = int(5.0 * sample_rate / hop_length)
+    detailed_peaks: List[Dict[str, Any]] = []
+    for t, idx in zip(sorted_timestamps, sorted_indices):
+        p_rms = float(rms[idx])
+        ratio = float(p_rms / avg_rms)
+        local_slice = rms[max(0, idx - w_half):min(len(rms), idx + w_half)]
+        local_mean = float(np.mean(local_slice)) if len(local_slice) > 0 else avg_rms
+        contrast = float(p_rms / max(1e-6, local_mean))
+        detailed_peaks.append({
+            "time": round(t, 2),
+            "ratio": round(ratio, 2),
+            "contrast": round(contrast, 2),
+            "rms": round(p_rms, 4),
+        })
+
+    return detailed_peaks

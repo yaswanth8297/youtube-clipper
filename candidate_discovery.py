@@ -467,6 +467,14 @@ def cluster_and_deduplicate_candidates(
                 )
             if "audio_peak_time" in cand:
                 matched_cluster["audio_spikes"].add(cand["audio_peak_time"])
+            matched_cluster["max_strength"] = max(
+                matched_cluster.get("max_strength", 0.0),
+                cand.get("strength", 0.0)
+            )
+            matched_cluster["max_contrast"] = max(
+                matched_cluster.get("max_contrast", 0.0),
+                cand.get("contrast", 0.0)
+            )
         else:
             # Create a new event cluster anchor
             event_clusters.append({
@@ -479,6 +487,7 @@ def cluster_and_deduplicate_candidates(
                 "audio_spikes": {cand["audio_peak_time"]} if "audio_peak_time" in cand else set(),
                 "primary_signal": cand["signal"],
                 "max_strength": cand.get("strength", 0.0),
+                "max_contrast": cand.get("contrast", 0.0),
             })
 
     # Build clean output pool
@@ -505,6 +514,9 @@ def cluster_and_deduplicate_candidates(
             "signal_count": len(sig_list),
             "primary_signal": cl["primary_signal"],
             "max_strength": cl["max_strength"],
+            "max_contrast": cl.get("max_contrast", 0.0),
+            "strength": cl["max_strength"],
+            "contrast": cl.get("max_contrast", 0.0),
             "heatmap_value": cl["heatmap_value"],
             "audio_spikes": sorted(list(cl["audio_spikes"])),
             "reason": (
@@ -513,11 +525,13 @@ def cluster_and_deduplicate_candidates(
             ),
         })
 
-    # Sort deduped candidates primarily by multi-signal consensus and heatmap/strength
+    # Sort deduped candidates primarily by multi-signal consensus and heatmap/contrast/strength
     deduped.sort(
         key=lambda c: (
             c["signal_count"],
             c["heatmap_value"],
+            len(c.get("audio_spikes", [])),
+            c.get("max_contrast", 0.0),
             c["max_strength"],
         ),
         reverse=True,
@@ -531,20 +545,21 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     for a highlight candidate using only lightweight metadata (before Whisper
     transcription or LLM evaluation).
 
-    Factors:
+    Distinguishes compelling moments from ordinary loud audio:
     - Multi-modal signal consensus (DUAL_SIGNAL, multi-signal clusters)
-    - Audience retention / replay peaks (heatmap_value)
-    - Audio energy spikes and spike density (multi-spike prolonged reactions)
-    - Peak volume / RMS ratio over baseline (strength / max_strength)
-    - Duration sweet spot for YouTube Shorts (22s - 42s)
-    - Semantic climax / reaction indicator in candidate reason metadata
+    - Viewer replay verification (heatmap_value)
+    - Dynamic reaction cadence (multiple spikes indicate prolonged action/reaction vs isolated noise)
+    - Dynamic onset contrast (sharp jump over local baseline vs flat loud noise)
+    - Peak volume ratio (bounded contribution: loudness alone never dominates)
+    - Duration sweet spot for YouTube Shorts (22s - 40s)
+    - Semantic action / climax indicators in candidate reason metadata
     """
     if not isinstance(cand, dict):
         return 0.0
 
     score = 0.0
 
-    # 1. Multi-modal Signal Consensus
+    # 1. Multi-modal Signal Consensus (Highest trust: verified by multiple independent modalities)
     cand_type = str(cand.get("type", "")).upper()
     signals = cand.get("signals") or []
     if isinstance(signals, (list, set, tuple)):
@@ -555,19 +570,18 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
         sig_set = set()
 
     if cand_type == "DUAL_SIGNAL" or sig_count >= 2:
-        score += 30.0
+        score += 28.0
     elif cand_type == "HEATMAP_ONLY" or "heatmap" in sig_set:
         score += 20.0
     elif cand_type == "AUDIO_ONLY" or "audio_spike" in sig_set:
-        score += 12.0
-    else:
         score += 10.0
+    else:
+        score += 8.0
 
-    # Bonus for additional independent signals (e.g., 3 signals = +10, 4 = +15)
     if sig_count > 1:
-        score += min((sig_count - 1) * 5.0, 15.0)
+        score += min((sig_count - 1) * 6.0, 18.0)
 
-    # 2. Audience Replay / Heatmap Peaks (0.0 to 1.0+)
+    # 2. Audience Replay Verification (Heatmap: actual human retention/replay)
     try:
         heatmap_val = float(cand.get("heatmap_value") or 0.0)
     except (ValueError, TypeError):
@@ -575,24 +589,44 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     if heatmap_val > 0.0:
         score += min(heatmap_val * 25.0, 25.0)
 
-    # 3. Audio Energy Spikes & Density
+    # 3. Dynamic Reaction Cadence (Multiple reaction spikes vs isolated noise blip)
+    # 4+ spikes = +24 pts, 3 spikes = +20 pts, 2 spikes = +12 pts, 1 isolated spike = +4 pts
     audio_spikes = cand.get("audio_spikes") or []
-    if isinstance(audio_spikes, (list, tuple)):
-        spike_count = len(audio_spikes)
-    else:
-        spike_count = 0
-    # Multiple audio spikes indicate prolonged high-intensity reactions/screaming
-    score += min(spike_count * 6.0, 24.0)
+    spike_count = len(audio_spikes) if isinstance(audio_spikes, (list, tuple)) else 0
 
-    # Audio peak strength / RMS ratio over baseline
+    if spike_count >= 4:
+        score += 24.0
+    elif spike_count == 3:
+        score += 20.0
+    elif spike_count == 2:
+        score += 12.0
+    elif spike_count == 1:
+        score += 4.0
+
+    # 4. Dynamic Contrast / Onset Sharpness (Distinguishes sudden emotional burst from steady loud drone)
+    # contrast = peak RMS / local baseline
+    try:
+        contrast = float(cand.get("contrast") or cand.get("max_contrast") or 0.0)
+    except (ValueError, TypeError):
+        contrast = 0.0
+
+    if contrast >= 3.5:
+        score += 12.0  # Sharp explosive transition from calm to intense
+    elif contrast >= 2.2:
+        score += 8.0   # Clear dynamic jump
+    elif contrast >= 1.5:
+        score += 4.0   # Moderate dynamic jump
+    # contrast < 1.5 gets 0 (steady/flat noise without dynamic burst)
+
+    # 5. Peak Volume / RMS Ratio over Baseline (Bounded: max 10 pts, loudness alone never wins)
     try:
         strength = float(cand.get("max_strength") or cand.get("strength") or 0.0)
     except (ValueError, TypeError):
         strength = 0.0
-    if strength > 0.0:
-        score += min(strength * 2.0, 16.0)
+    if strength > 1.0:
+        score += min(max(0.0, (strength - 1.0) * 1.6), 10.0)
 
-    # 4. Duration Sweet Spot for YouTube Shorts (20s - 45s)
+    # 6. Duration Sweet Spot for YouTube Shorts (22s - 40s)
     try:
         duration = float(cand.get("duration") or 0.0)
         if duration <= 0.0:
@@ -602,19 +636,21 @@ def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
     except (ValueError, TypeError):
         duration = 0.0
 
-    if 22.0 <= duration <= 42.0:
-        score += 10.0
-    elif 16.0 <= duration < 22.0 or 42.0 < duration <= 50.0:
-        score += 5.0
+    if 22.0 <= duration <= 40.0:
+        score += 8.0
+    elif 16.0 <= duration < 22.0 or 40.0 < duration <= 48.0:
+        score += 4.0
 
-    # 5. Semantic Signal / Climax Trigger Keywords in Metadata
+    # 7. Semantic / Event Context in Metadata (climax, clutch, totem, duel, bounty, surprise)
     reason = str(cand.get("reason", "")).lower()
     high_value_keywords = (
-        "climax", "screaming", "replay", "clutch", "bounty", "totem",
-        "intense", "shout", "surprise", "twist", "surge", "high confidence"
+        "climax", "clutch", "totem", "bounty", "duel", "ambush",
+        "surprise", "twist", "laughter", "screaming", "replay peak",
+        "high stakes", "heart steal", "betrayal"
     )
-    if any(kw in reason for kw in high_value_keywords):
-        score += 5.0
+    matching_kws = sum(1 for kw in high_value_keywords if kw in reason)
+    if matching_kws > 0:
+        score += min(matching_kws * 3.0, 9.0)
 
     return round(score, 2)
 
@@ -623,6 +659,7 @@ def pre_rank_candidates(
     candidates: List[Dict[str, Any]],
     target_count: int = 3,
     min_separation_seconds: float = 30.0,
+    verbose: bool = True,
 ) -> List[Dict[str, Any]]:
     """Deterministically pre-ranks the full candidate pool and selects at most target_count
     distinct, high-potential candidate windows across the stream before expensive
@@ -633,6 +670,7 @@ def pre_rank_candidates(
     - Coverage of high-potency moments throughout the entire timeline (not just the start)
     - Anti-cannibalization temporal separation between selected clips
     - Strict target_count ceiling (never exceeds target_count)
+    - Full dry-run diagnostics displaying top 10 candidates before 3-candidate limit
     """
     if not candidates:
         return []
@@ -654,9 +692,6 @@ def pre_rank_candidates(
     if not valid_cands:
         return []
 
-    if len(valid_cands) <= target_count:
-        return sorted(valid_cands, key=lambda c: float(c.get("clip_start", 0.0)))
-
     # Compute pre-score for each candidate
     scored_cands = []
     for cand in valid_cands:
@@ -668,18 +703,59 @@ def pre_rank_candidates(
     # Sort deterministically:
     # 1. pre_score descending
     # 2. signal_count descending
-    # 3. audio_spike count descending
-    # 4. heatmap_value descending
-    # 5. clip_start ascending (tie-breaker)
+    # 3. dynamic contrast descending
+    # 4. audio_spikes count descending
+    # 5. heatmap_value descending
+    # 6. strength descending
+    # 7. clip_start ascending (final deterministic tie-breaker)
     scored_cands.sort(
         key=lambda c: (
             -float(c.get("pre_score", 0.0)),
             -len(c.get("signals") or []) if isinstance(c.get("signals"), (list, set, tuple)) else -int(c.get("signal_count", 1)),
+            -float(c.get("contrast") or c.get("max_contrast") or 0.0),
             -len(c.get("audio_spikes") or []) if isinstance(c.get("audio_spikes"), (list, tuple)) else 0,
             -float(c.get("heatmap_value") or 0.0),
+            -float(c.get("strength") or c.get("max_strength") or 0.0),
             float(c.get("clip_start", 0.0)),
         )
     )
+
+    def _fmt(sec: float) -> str:
+        s = int(sec)
+        h = s // 3600
+        m = (s % 3600) // 60
+        sc = s % 60
+        return f"{h:02d}:{m:02d}:{sc:02d}" if h > 0 else f"{m:02d}:{sc:02d}"
+
+    # Diagnostics: Top 10 pre-ranked candidates BEFORE 3-candidate limit
+    if verbose:
+        print("\n" + "=" * 80)
+        print(f"  [Candidate Pre-Ranking Diagnostics] Discovered {len(scored_cands)} candidate(s) across stream.")
+        print(f"  Top {min(10, len(scored_cands))} Pre-Ranked Candidates (before {target_count}-candidate limit):")
+        print("=" * 80)
+        for rank, c in enumerate(scored_cands[:10], start=1):
+            cs = float(c.get("clip_start", 0.0))
+            ce = float(c.get("clip_end", 0.0))
+            sc = float(c.get("pre_score", 0.0))
+            sigs = c.get("signals") or [c.get("type", "AUDIO_ONLY")]
+            spikes = len(c.get("audio_spikes") or [])
+            st = float(c.get("strength") or c.get("max_strength") or 0.0)
+            ct = float(c.get("contrast") or c.get("max_contrast") or 0.0)
+            reason = str(c.get("reason", ""))
+            if len(reason) > 55:
+                reason = reason[:52] + "..."
+            print(
+                f"  #{rank:02d} | {_fmt(cs)} -> {_fmt(ce)} ({cs:6.1f}s-{ce:6.1f}s) | "
+                f"Score: {sc:5.1f} | Sigs: {len(sigs)} | Spikes: {spikes} | "
+                f"Vol: {st:4.1f}x | Contrast: {ct:4.1f}x | {reason}"
+            )
+        print("=" * 80)
+
+    if len(valid_cands) <= target_count:
+        final_few = sorted(valid_cands, key=lambda c: float(c.get("clip_start", 0.0)))
+        if verbose:
+            print(f"  [Candidate Pre-Ranking Selection] Pool ({len(final_few)}) <= limit ({target_count}). All passed to evaluation.\n")
+        return final_few
 
     # Greedy Selection with Temporal Separation
     selected: List[Dict[str, Any]] = []
@@ -688,7 +764,6 @@ def pre_rank_candidates(
         c_end = float(cand["clip_end"])
         c_mid = (c_start + c_end) / 2.0
 
-        # Check separation against already selected candidates
         too_close = False
         for s in selected:
             s_mid = (float(s["clip_start"]) + float(s["clip_end"])) / 2.0
@@ -712,6 +787,14 @@ def pre_rank_candidates(
 
     # Strictly guarantee target_count boundary
     final_cands = selected[:target_count]
+
+    # Diagnostics: Final selected candidates
+    if verbose:
+        print(f"  [Candidate Pre-Ranking Selection] Selected {len(final_cands)} highest-ranked candidate(s) (temporal sep: {min_separation_seconds:.0f}s):")
+        for idx, c in enumerate(final_cands, start=1):
+            cs = float(c.get("clip_start", 0.0))
+            print(f"    -> #{idx:02d} at {_fmt(cs)} ({cs:.1f}s) | Pre-Score: {c.get('pre_score', 0.0):.1f} | {c.get('reason', '')}")
+        print("=" * 80 + "\n")
 
     # Return sorted by timeline (clip_start) for downstream stages
     final_cands.sort(key=lambda c: float(c.get("clip_start", 0.0)))
