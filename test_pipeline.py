@@ -246,8 +246,22 @@ def transcribe_candidate_context_audio(
         subprocess.run(slice_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         if not os.path.exists(temp_audio_slice):
-            continue
+            # Safe local fallback: re-encode audio slice if stream copy failed
+            fallback_slice_cmd = [
+                ffmpeg_bin, "-y",
+                "-ss", str(slice_start),
+                "-t", str(slice_duration),
+                "-i", full_audio_path,
+                "-vn", "-c:a", "aac",
+                temp_audio_slice,
+            ]
+            subprocess.run(fallback_slice_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not os.path.exists(temp_audio_slice):
+                print(f"[Transcribing] Warning: could not slice audio for candidate #{idx} [{c_start:.1f}s -> {c_end:.1f}s]")
+                continue
 
+        cand_segment_count = 0
+        cand_word_count = 0
         try:
             whisper_segments, _ = model.transcribe(temp_audio_slice, word_timestamps=True)
             for seg in whisper_segments:
@@ -259,6 +273,7 @@ def transcribe_candidate_context_audio(
                             "start": round(w.start + slice_start, 2),
                             "end": round(w.end + slice_start, 2),
                         })
+                        cand_word_count += 1
 
                 all_segments.append({
                     "start": round(seg.start + slice_start, 2),
@@ -266,6 +281,9 @@ def transcribe_candidate_context_audio(
                     "text": seg.text.strip(),
                     "words": seg_words,
                 })
+                cand_segment_count += 1
+            print(f"  [Transcribing] Candidate #{idx} ({format_timestamp(c_start)} -> {format_timestamp(c_end)}): "
+                  f"extracted {cand_segment_count} dialogue segment(s) ({cand_word_count} words).")
         finally:
             if os.path.exists(temp_audio_slice):
                 try:
@@ -273,7 +291,7 @@ def transcribe_candidate_context_audio(
                 except OSError:
                     pass
 
-    print(f"[Transcribing] Extracted {len(all_segments)} dialogue segment(s) across candidate zones.")
+    print(f"[Transcribing] Total {len(all_segments)} dialogue segment(s) aligned to stream timeline.")
     return all_segments
 
 

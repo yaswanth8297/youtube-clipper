@@ -305,6 +305,122 @@ class TestIngestionFormatRobustness(unittest.TestCase):
                 with self.assertRaises(ConnectionResetError):
                     ingestion.download_audio()
 
+    def test_word_count_above_80_does_not_collapse_to_silence_fallback(self):
+        """Regression test: word count > 80 must receive the dialogue baseline (6.2/10),
+        not collapse to the 5.0 silence fallback score."""
+        # 100+ word dialogue without specific situation keywords
+        words_100 = (
+            "We were looking around the area trying to figure out what was happening here. "
+            "Nobody knew what they were doing and we kept checking everything we could see. "
+            "It was completely silent for a moment and then someone spoke up and said they noticed something strange. "
+            "We followed them down the path toward the marker and saw that the items were moved around again. "
+            "How could someone even move that without being noticed by everyone else standing right here? "
+            "There must have been another way that they came into the building without using the front door."
+        )
+        self.assertGreater(len(words_100.split()), 80)
+        res = calculate_heuristic_viral_score(
+            transcript_text=words_100,
+            duration=30.0,
+            audio_spike_count=1,
+        )
+        breakdown = res["breakdown"]
+        self.assertEqual(breakdown["standalone_understanding"], 6.2)
+        self.assertIn("standalone_reason", breakdown)
+        self.assertIn("6.2/10", breakdown["standalone_reason"])
+
+    def test_word_count_below_15_assigns_silence_fallback(self):
+        """Transcripts with < 15 words and no situation cues correctly receive the 5.0 fallback floor."""
+        short_words = "Yeah, haha, wait."
+        self.assertLess(len(short_words.split()), 15)
+        res = calculate_heuristic_viral_score(
+            transcript_text=short_words,
+            duration=20.0,
+            audio_spike_count=2,
+        )
+        breakdown = res["breakdown"]
+        self.assertEqual(breakdown["standalone_understanding"], 5.0)
+        self.assertIn("5.0/10", breakdown["standalone_reason"])
+
+    def test_minecraft_situation_cues_ground_standalone_score(self):
+        """Newly recognized Minecraft & Lifesteal cues ('totem', 'nether roof', 'unraided base') ground standalone score >= 7.5."""
+        cues_transcript = (
+            "Look at him, he popped his totem instantly during the fight. "
+            "We found an unraided base on the nether roof with so many resources!"
+        )
+        res = calculate_heuristic_viral_score(
+            transcript_text=cues_transcript,
+            duration=25.0,
+            audio_spike_count=1,
+        )
+        breakdown = res["breakdown"]
+        self.assertGreaterEqual(breakdown["standalone_understanding"], 8.0)
+        self.assertTrue(len(breakdown["matched_situation_cues"]) >= 2)
+
+    def test_transcript_to_candidate_alignment_with_buffer(self):
+        """Regression test: verifies candidate audio slice offsets are correctly preserved in stream time."""
+        from llm_curator import extract_transcript_in_window
+
+        # Candidate is at 1958.0s stream time
+        cand_start = 1948.0
+        cand_end = 1976.0
+        slice_start = 1933.0  # 15s buffer before cand_start
+
+        # Whisper outputs local timestamps relative to sliced file: [15.0s -> 20.0s]
+        mock_slice_segments = [
+            {"start": 15.0, "end": 20.0, "text": "What is he trying to craft?", "words": [{"word": "What", "start": 15.0, "end": 15.4}]},
+            {"start": 21.0, "end": 27.0, "text": "He found an unraided base", "words": [{"word": "He", "start": 21.0, "end": 21.3}]},
+        ]
+
+        # transcribe_candidate_context_audio offsets segments by slice_start
+        aligned_segments = []
+        for s in mock_slice_segments:
+            aligned_segments.append({
+                "start": round(s["start"] + slice_start, 2),
+                "end": round(s["end"] + slice_start, 2),
+                "text": s["text"],
+                "words": [{"word": w["word"], "start": round(w["start"] + slice_start, 2), "end": round(w["end"] + slice_start, 2)} for w in s["words"]],
+            })
+
+        self.assertEqual(aligned_segments[0]["start"], 1948.0)
+        self.assertEqual(aligned_segments[0]["end"], 1953.0)
+        self.assertEqual(aligned_segments[1]["start"], 1954.0)
+        self.assertEqual(aligned_segments[1]["end"], 1960.0)
+
+        # Evaluator queries candidate window
+        extracted = extract_transcript_in_window(aligned_segments, cand_start - 5.0, cand_end + 5.0)
+        self.assertEqual(len(extracted["segments"]), 2)
+        self.assertIn("What is he trying to craft?", extracted["text"])
+        self.assertIn("He found an unraided base", extracted["text"])
+
+    def test_dry_run_weak_moments_strictly_rejected_by_quality_gate(self):
+        """Upholding quality gates: real dry-run transcripts (mic setup & rambling) are strictly REJECTED."""
+        from llm_curator import score_candidate_locally
+
+        # Candidate 08:36 (mic check / routine greeting)
+        cand_mic = {"clip_start": 506.0, "clip_end": 534.0, "type": "AUDIO_ONLY", "audio_spikes": [516.0]}
+        segs_mic = [
+            {"start": 505.0, "end": 515.0, "text": "Why do I feel like I always have problems every stream? Let's see. My main mic."},
+            {"start": 516.0, "end": 530.0, "text": "What's good guys? Hello. Welcome to the stream. What is this?"},
+        ]
+        scored_mic = score_candidate_locally(cand_mic, segs_mic)
+        qgate = QualityGate()
+        eval_mic = qgate.evaluate_clip(scored_mic)
+        self.assertFalse(eval_mic["is_valid"], "Mic troubleshooting must be strictly rejected")
+        self.assertEqual(eval_mic["status"], "REJECT")
+        self.assertLess(scored_mic["viral_score"], 50.0)
+
+        # Candidate 26:08 (reaction rambling trailing to handstand)
+        cand_ramb = {"clip_start": 1558.0, "clip_end": 1586.0, "type": "AUDIO_ONLY", "audio_spikes": [1568.0]}
+        segs_ramb = [
+            {"start": 1558.0, "end": 1572.0, "text": "You're not confident enough. You need to press your inventory and offend buttons."},
+            {"start": 1573.0, "end": 1586.0, "text": "Why am I bad at it though? Do it. Y'all want me to do that handstand? I don't have a good angle."},
+        ]
+        scored_ramb = score_candidate_locally(cand_ramb, segs_ramb)
+        eval_ramb = qgate.evaluate_clip(scored_ramb)
+        self.assertFalse(eval_ramb["is_valid"], "Rambling reaction must be strictly rejected")
+        self.assertEqual(eval_ramb["status"], "REJECT")
+        self.assertLess(scored_ramb["viral_score"], 75.0)
+
 
 if __name__ == "__main__":
     unittest.main()

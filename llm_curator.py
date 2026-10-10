@@ -998,6 +998,34 @@ def score_candidate_locally(
         },
         "reason": f"Empirical channel scoring: {heur.get('breakdown')} | Event: {ev_data.get('event_summary')}",
     })
+
+    bdown = heur.get("breakdown", {})
+    clean_spoken = re.sub(r"\[\d+:\d+(?:\.\d+)?\s*->\s*\d+:\d+(?:\.\d+)?\]", "", refined_text).strip()
+    words_count = len(clean_spoken.split())
+    ctx_pen = bdown.get("context_penalty", 0.0)
+    ctx_pen_reason = bdown.get("context_penalty_reason", "none")
+    pen_str = f"context=-{ctx_pen:.1f} ({ctx_pen_reason})" if ctx_pen > 0 else "none"
+    stand_pen = bdown.get("standalone_penalty", 0.0)
+    if stand_pen > 0:
+        pen_str += f", standalone=-{stand_pen:.1f}"
+
+    cid = cand.get("candidate_id", 1)
+    snippet = clean_spoken[:120] + ("..." if len(clean_spoken) > 120 else "")
+    print(
+        f"\n  [Local Evaluator] Candidate #{cid:02d} [{final_start:6.1f}s -> {final_end:6.1f}s] "
+        f"({final_end - final_start:4.1f}s, {words_count} words):\n"
+        f"    * Viral Score      : {v_score:4.1f}/100 [Base: {bdown.get('base_viral_score', 0):.1f}, Adaptive: {bdown.get('adaptive_adjustment', 0):+.1f}]\n"
+        f"    * Standalone       : {standalone_val:3.1f}/10 ({bdown.get('standalone_reason', 'N/A')})\n"
+        f"    * Core Components  : Hook={bdown.get('hook_strength', 0):.1f}/20 | Payoff={bdown.get('payoff_strength', 0):.1f}/20 | "
+        f"Emotion={bdown.get('emotional_intensity', 0):.1f}/15 | Curiosity={bdown.get('curiosity', 0):.1f}/15\n"
+        f"    * Retention Factors: Visual={bdown.get('visual_interest', 0):.1f}/10 | Replay={bdown.get('replay_potential', 0):.1f}/5 | "
+        f"Comment={bdown.get('comment_potential', 0):.1f}/5\n"
+        f"    * Penalties Applied: {pen_str}\n"
+        f"    * Scroll-Stop Gate : {'PASS' if heur.get('scroll_stop_worthy') else 'FAIL (requires score >= 75.0 and hook >= 12.0)'}\n"
+        f"    * Title Selected   : '{title}'\n"
+        f"    * Spoken Excerpt   : \"{snippet}\""
+    )
+
     return cand_data
 
 
@@ -1305,7 +1333,7 @@ def evaluate_and_refine_candidates(
     if rejected:
         print(f"\n[Quality Gate] Filtered out {len(rejected)} candidate(s) (score below threshold or cannibalization):")
         for r in rejected:
-            print(f"  - [{r.get('clip_start'):.1f}s]: Score {r.get('viral_score')} | Reasons: {r.get('quality_gate_reasons')}")
+            print(f"  - [{r.get('clip_start'):.1f}s]: Score {r.get('viral_score')} | Standalone: {r.get('standalone_score', 0):.1f}/10 | Reasons: {r.get('quality_gate_reasons')}")
 
     print(f"\n[LLM Curator] === APPROVED HIGH-POTENTIAL MOMENTS ({len(approved_winners)}) ===")
     for rank, w in enumerate(approved_winners, start=1):

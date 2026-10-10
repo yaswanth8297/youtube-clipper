@@ -317,18 +317,27 @@ def calculate_heuristic_viral_score(
         "auction", "150 billion", "farlands", "world border",
         "butterfly effect", "trident", "geometry", "troll",
         "bounty", "trap", "trapped", "escape", "hunting", "hunters",
-        "pvp", "duel", "tournament", "crystal", "roller coaster", "pixel art"
+        "pvp", "duel", "tournament", "crystal", "roller coaster", "pixel art",
+        "lifesteal", "hearts", "heart", "totem", "toteming", "offhand",
+        "revive", "revive beacon", "nether roof", "unraided base", "raided base",
+        "base raid", "raid", "elytra", "wither", "mace", "obsidian", "bedrock",
+        "scam", "scammed", "grief", "griefed", "clutch", "stealing", "stole",
     ]
-    situation_matches = sum(1 for c in clear_situation_cues if c in text_lower)
+    matched_situation_cues = [c for c in clear_situation_cues if c in text_lower]
+    situation_matches = len(matched_situation_cues)
     if situation_matches >= 2:
         standalone_score = 8.0
+        standalone_reason = f"Clear situational grounding with {situation_matches} cue(s) ({matched_situation_cues[:3]}) -> 8.0/10"
     elif situation_matches == 1:
         standalone_score = 7.5
+        standalone_reason = f"Moderate situational grounding with cue '{matched_situation_cues[0]}' -> 7.5/10"
     else:
-        if 15 <= word_count <= 80:
+        if word_count >= 15:
             standalone_score = 6.2
+            standalone_reason = f"No specific situation cues identified; dialogue present ({word_count} words) -> baseline 6.2/10 (requires >= 7.0 for standalone comprehension)"
         else:
             standalone_score = 5.0
+            standalone_reason = f"No specific situation cues and minimal dialogue ({word_count} words < 15) -> baseline fallback 5.0/10"
 
     if any(k in text_lower for k in ["hit", "punch", "attack", "what did i do", "why did you", "idiot"]) and situation_matches >= 1:
         standalone_score = min(10.0, standalone_score + 0.8)
@@ -372,13 +381,18 @@ def calculate_heuristic_viral_score(
 
     # Penalties
     context_penalty = 0.0
+    context_penalty_reason = "none"
     for pat in CONTEXT_PENALTY_TRIGGERS:
         if re.search(pat, text_lower):
             context_penalty += 25.0
+            context_penalty_reason = f"Stream routine/anti-pattern matched: '{pat}'"
             break
 
     if audio_spike_count >= 3 and word_count < 10:
         context_penalty += 15.0
+        context_penalty_reason = (
+            (context_penalty_reason + " + ") if context_penalty > 0 else ""
+        ) + f"High scream cluster with minimal speech ({word_count} words)"
 
     base_score = max(0.0, min(100.0, subtotal - context_penalty - standalone_penalty))
 
@@ -445,10 +459,13 @@ def calculate_heuristic_viral_score(
             "emotional_intensity": round(emotion_score, 1),
             "curiosity": round(curiosity_score, 1),
             "standalone_understanding": round(standalone_score, 1),
+            "standalone_reason": standalone_reason,
+            "matched_situation_cues": matched_situation_cues,
             "visual_interest": round(visual_score, 1),
             "replay_potential": round(replay_score, 1),
             "comment_potential": round(comment_score, 1),
             "context_penalty": round(context_penalty, 1),
+            "context_penalty_reason": context_penalty_reason,
             "standalone_penalty": round(standalone_penalty, 1),
             "base_viral_score": round(base_score, 1),
             "adaptive_adjustment": round(adaptive_adj, 1),
