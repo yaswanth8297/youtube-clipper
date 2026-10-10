@@ -1083,8 +1083,9 @@ def evaluate_and_refine_candidates(
     # Enforce strict candidate limit at candidate-selection/evaluation boundary for local scoring and Gemini
     max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
     if len(valid_candidates) > max_candidates_limit:
-        print(f"[LLM Curator] Enforcing candidate limit: capping from {len(valid_candidates)} to {max_candidates_limit} at evaluation boundary.")
-        valid_candidates = valid_candidates[:max_candidates_limit]
+        print(f"[LLM Curator] Enforcing candidate limit: pre-ranking and capping from {len(valid_candidates)} to {max_candidates_limit} at evaluation boundary.")
+        from candidate_discovery import pre_rank_candidates
+        valid_candidates = pre_rank_candidates(valid_candidates, target_count=max_candidates_limit)
 
     total_candidates = len(valid_candidates)
     if not valid_candidates:

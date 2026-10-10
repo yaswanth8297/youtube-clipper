@@ -603,60 +603,13 @@ def run_pipeline(
     MAX_CANDIDATES_TO_EVALUATE = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
     target_eval_count = min(len(all_candidates), max_shorts, MAX_CANDIDATES_TO_EVALUATE)
 
-    dual_cands = [c for c in all_candidates if c.get("type") == "DUAL_SIGNAL"]
-    heatmap_cands = [c for c in all_candidates if c.get("type") == "HEATMAP_ONLY"]
-    heatmap_cands.sort(key=lambda c: float(c.get("heatmap_value", 0.0)), reverse=True)
-    audio_cands = [c for c in all_candidates if c.get("type") == "AUDIO_ONLY"]
-    other_cands = [
-        c for c in all_candidates
-        if c.get("type") not in ("DUAL_SIGNAL", "HEATMAP_ONLY", "AUDIO_ONLY")
-    ]
+    from candidate_discovery import pre_rank_candidates
 
-    selected_cands: List[Dict[str, Any]] = []
-    selected_cands.extend(dual_cands[:target_eval_count])
-
-    slots_left = target_eval_count - len(selected_cands)
-    if slots_left > 0:
-        selected_cands.extend(heatmap_cands[:slots_left])
-
-    slots_left = target_eval_count - len(selected_cands)
-    if slots_left > 0 and audio_cands:
-        if len(audio_cands) <= slots_left:
-            selected_cands.extend(audio_cands)
-        else:
-            step = len(audio_cands) / float(slots_left)
-            sampled_audio = [audio_cands[min(int(i * step), len(audio_cands) - 1)] for i in range(slots_left)]
-            selected_cands.extend(sampled_audio)
-
-    slots_left = target_eval_count - len(selected_cands)
-    if slots_left > 0 and other_cands:
-        selected_cands.extend(other_cands[:slots_left])
-
-    # If any slots still remain, fill with any remaining candidates
-    slots_left = target_eval_count - len(selected_cands)
-    if slots_left > 0:
-        seen = {id(c) for c in selected_cands}
-        remaining = [c for c in all_candidates if id(c) not in seen]
-        selected_cands.extend(remaining[:slots_left])
-
-    # Filter out malformed candidates safely
-    valid_selected: List[Dict[str, Any]] = []
-    for idx, c in enumerate(selected_cands, start=1):
-        if not isinstance(c, dict):
-            print(f"  [Discovery] Skipping malformed candidate #{idx}: not a dict ({c!r})")
-            continue
-        try:
-            cs = float(c.get("clip_start", -1.0))
-            ce = float(c.get("clip_end", -1.0))
-            if cs < 0.0 or ce <= cs:
-                print(f"  [Discovery] Skipping malformed candidate #{idx}: invalid interval [{cs}s -> {ce}s]")
-                continue
-            valid_selected.append(c)
-        except (ValueError, TypeError) as ex:
-            print(f"  [Discovery] Skipping malformed candidate #{idx}: {ex}")
-            continue
-
-    candidates_to_evaluate = valid_selected[:target_eval_count]
+    candidates_to_evaluate = pre_rank_candidates(
+        candidates=all_candidates,
+        target_count=target_eval_count,
+        min_separation_seconds=30.0,
+    )
     if len(candidates_to_evaluate) > MAX_CANDIDATES_TO_EVALUATE:
         candidates_to_evaluate = candidates_to_evaluate[:MAX_CANDIDATES_TO_EVALUATE]
     candidates_to_evaluate.sort(key=lambda c: float(c.get("clip_start", 0.0)))

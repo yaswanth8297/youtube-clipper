@@ -526,6 +526,199 @@ def cluster_and_deduplicate_candidates(
     return deduped[:target_max_pool]
 
 
+def calculate_candidate_pre_score(cand: Dict[str, Any]) -> float:
+    """Computes a deterministic, inexpensive pre-ranking score (0.0 to 100.0+)
+    for a highlight candidate using only lightweight metadata (before Whisper
+    transcription or LLM evaluation).
+
+    Factors:
+    - Multi-modal signal consensus (DUAL_SIGNAL, multi-signal clusters)
+    - Audience retention / replay peaks (heatmap_value)
+    - Audio energy spikes and spike density (multi-spike prolonged reactions)
+    - Peak volume / RMS ratio over baseline (strength / max_strength)
+    - Duration sweet spot for YouTube Shorts (22s - 42s)
+    - Semantic climax / reaction indicator in candidate reason metadata
+    """
+    if not isinstance(cand, dict):
+        return 0.0
+
+    score = 0.0
+
+    # 1. Multi-modal Signal Consensus
+    cand_type = str(cand.get("type", "")).upper()
+    signals = cand.get("signals") or []
+    if isinstance(signals, (list, set, tuple)):
+        sig_count = len(signals)
+        sig_set = {str(s).lower() for s in signals}
+    else:
+        sig_count = int(cand.get("signal_count", 1))
+        sig_set = set()
+
+    if cand_type == "DUAL_SIGNAL" or sig_count >= 2:
+        score += 30.0
+    elif cand_type == "HEATMAP_ONLY" or "heatmap" in sig_set:
+        score += 20.0
+    elif cand_type == "AUDIO_ONLY" or "audio_spike" in sig_set:
+        score += 12.0
+    else:
+        score += 10.0
+
+    # Bonus for additional independent signals (e.g., 3 signals = +10, 4 = +15)
+    if sig_count > 1:
+        score += min((sig_count - 1) * 5.0, 15.0)
+
+    # 2. Audience Replay / Heatmap Peaks (0.0 to 1.0+)
+    try:
+        heatmap_val = float(cand.get("heatmap_value") or 0.0)
+    except (ValueError, TypeError):
+        heatmap_val = 0.0
+    if heatmap_val > 0.0:
+        score += min(heatmap_val * 25.0, 25.0)
+
+    # 3. Audio Energy Spikes & Density
+    audio_spikes = cand.get("audio_spikes") or []
+    if isinstance(audio_spikes, (list, tuple)):
+        spike_count = len(audio_spikes)
+    else:
+        spike_count = 0
+    # Multiple audio spikes indicate prolonged high-intensity reactions/screaming
+    score += min(spike_count * 6.0, 24.0)
+
+    # Audio peak strength / RMS ratio over baseline
+    try:
+        strength = float(cand.get("max_strength") or cand.get("strength") or 0.0)
+    except (ValueError, TypeError):
+        strength = 0.0
+    if strength > 0.0:
+        score += min(strength * 2.0, 16.0)
+
+    # 4. Duration Sweet Spot for YouTube Shorts (20s - 45s)
+    try:
+        duration = float(cand.get("duration") or 0.0)
+        if duration <= 0.0:
+            cs = float(cand.get("clip_start", 0.0))
+            ce = float(cand.get("clip_end", 0.0))
+            duration = max(0.0, ce - cs)
+    except (ValueError, TypeError):
+        duration = 0.0
+
+    if 22.0 <= duration <= 42.0:
+        score += 10.0
+    elif 16.0 <= duration < 22.0 or 42.0 < duration <= 50.0:
+        score += 5.0
+
+    # 5. Semantic Signal / Climax Trigger Keywords in Metadata
+    reason = str(cand.get("reason", "")).lower()
+    high_value_keywords = (
+        "climax", "screaming", "replay", "clutch", "bounty", "totem",
+        "intense", "shout", "surprise", "twist", "surge", "high confidence"
+    )
+    if any(kw in reason for kw in high_value_keywords):
+        score += 5.0
+
+    return round(score, 2)
+
+
+def pre_rank_candidates(
+    candidates: List[Dict[str, Any]],
+    target_count: int = 3,
+    min_separation_seconds: float = 30.0,
+) -> List[Dict[str, Any]]:
+    """Deterministically pre-ranks the full candidate pool and selects at most target_count
+    distinct, high-potential candidate windows across the stream before expensive
+    transcription or LLM scoring.
+
+    Enforces:
+    - Inexpensive, deterministic scoring across all discovered candidates
+    - Coverage of high-potency moments throughout the entire timeline (not just the start)
+    - Anti-cannibalization temporal separation between selected clips
+    - Strict target_count ceiling (never exceeds target_count)
+    """
+    if not candidates:
+        return []
+
+    # Validate and copy candidates
+    valid_cands: List[Dict[str, Any]] = []
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        try:
+            cs = float(c.get("clip_start", -1.0))
+            ce = float(c.get("clip_end", -1.0))
+            if cs < 0.0 or ce <= cs:
+                continue
+            valid_cands.append(c)
+        except (ValueError, TypeError):
+            continue
+
+    if not valid_cands:
+        return []
+
+    if len(valid_cands) <= target_count:
+        return sorted(valid_cands, key=lambda c: float(c.get("clip_start", 0.0)))
+
+    # Compute pre-score for each candidate
+    scored_cands = []
+    for cand in valid_cands:
+        p_score = calculate_candidate_pre_score(cand)
+        c_copy = dict(cand)
+        c_copy["pre_score"] = p_score
+        scored_cands.append(c_copy)
+
+    # Sort deterministically:
+    # 1. pre_score descending
+    # 2. signal_count descending
+    # 3. audio_spike count descending
+    # 4. heatmap_value descending
+    # 5. clip_start ascending (tie-breaker)
+    scored_cands.sort(
+        key=lambda c: (
+            -float(c.get("pre_score", 0.0)),
+            -len(c.get("signals") or []) if isinstance(c.get("signals"), (list, set, tuple)) else -int(c.get("signal_count", 1)),
+            -len(c.get("audio_spikes") or []) if isinstance(c.get("audio_spikes"), (list, tuple)) else 0,
+            -float(c.get("heatmap_value") or 0.0),
+            float(c.get("clip_start", 0.0)),
+        )
+    )
+
+    # Greedy Selection with Temporal Separation
+    selected: List[Dict[str, Any]] = []
+    for cand in scored_cands:
+        c_start = float(cand["clip_start"])
+        c_end = float(cand["clip_end"])
+        c_mid = (c_start + c_end) / 2.0
+
+        # Check separation against already selected candidates
+        too_close = False
+        for s in selected:
+            s_mid = (float(s["clip_start"]) + float(s["clip_end"])) / 2.0
+            if abs(c_mid - s_mid) < min_separation_seconds:
+                too_close = True
+                break
+
+        if not too_close:
+            selected.append(cand)
+            if len(selected) >= target_count:
+                break
+
+    # If separation was too strict to fill target_count, backfill from remaining top-scored
+    if len(selected) < target_count:
+        selected_ids = {id(s) for s in selected}
+        for cand in scored_cands:
+            if id(cand) not in selected_ids and cand not in selected:
+                selected.append(cand)
+                if len(selected) >= target_count:
+                    break
+
+    # Strictly guarantee target_count boundary
+    final_cands = selected[:target_count]
+
+    # Return sorted by timeline (clip_start) for downstream stages
+    final_cands.sort(key=lambda c: float(c.get("clip_start", 0.0)))
+    return final_cands
+
+
+
 def score_candidate_pool(
     candidates: List[Dict[str, Any]],
     transcript_segments: List[Dict[str, Any]],

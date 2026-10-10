@@ -746,7 +746,257 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                 mock_pipeline.assert_called_once()
                 self.assertEqual(mock_pipeline.call_args[1]["youtube_url"], "https://youtube.com/watch?v=stream_1")
 
+    # 34. Candidate Pre-Ranking: Selects stronger moments later in stream over weak early moments
+    def test_34_pre_rank_candidates_selects_stronger_moments_later_in_stream(self):
+        from candidate_discovery import pre_rank_candidates, calculate_candidate_pre_score
+
+        # Simulate 39 candidates across a 7-hour stream:
+        # First 3 candidates are weak early stream setup moments
+        early_candidates = [
+            {
+                "clip_start": 180.0,
+                "clip_end": 210.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [190.0],
+                "strength": 2.2,
+                "reason": "Mild volume spike early stream",
+            },
+            {
+                "clip_start": 240.0,
+                "clip_end": 270.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [250.0],
+                "strength": 2.3,
+                "reason": "Gathering resources early stream",
+            },
+            {
+                "clip_start": 300.0,
+                "clip_end": 330.0,
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [310.0],
+                "strength": 2.4,
+                "reason": "Walking to base early stream",
+            },
+        ]
+
+        # Candidates later in stream include high-intensity climaxes with multi-signal consensus
+        late_candidates = [
+            {
+                "clip_start": 3600.0,
+                "clip_end": 3632.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [3605.0, 3615.0, 3625.0],
+                "heatmap_value": 0.88,
+                "strength": 6.5,
+                "reason": "Audience replay peak aligned with 3 volume/scream spikes in massive PvP duel",
+            },
+            {
+                "clip_start": 7200.0,
+                "clip_end": 7230.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "narrative_climax"],
+                "audio_spikes": [7208.0, 7218.0, 7226.0],
+                "strength": 7.0,
+                "reason": "High stakes totem pop and clutch screaming climax",
+            },
+            {
+                "clip_start": 14400.0,
+                "clip_end": 14434.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "transcript_hook"],
+                "audio_spikes": [14405.0, 14418.0, 14429.0],
+                "strength": 6.8,
+                "reason": "Unexpected bounty hunter ambush twist and screaming reaction",
+            },
+        ]
+
+        # 33 filler candidates
+        filler_candidates = [
+            {
+                "clip_start": 400.0 + (i * 300.0),
+                "clip_end": 430.0 + (i * 300.0),
+                "type": "AUDIO_ONLY",
+                "signals": ["audio_spike"],
+                "audio_spikes": [410.0 + (i * 300.0)],
+                "strength": 2.5,
+                "reason": f"Generic audio spike #{i}",
+            }
+            for i in range(33)
+        ]
+
+        full_pool = early_candidates + filler_candidates + late_candidates
+        self.assertEqual(len(full_pool), 39)
+
+        # Pre-rank to target 3
+        selected = pre_rank_candidates(full_pool, target_count=3)
+
+        # Must strictly select at most 3
+        self.assertEqual(len(selected), 3)
+
+        # Selected candidates must be the 3 strong moments from later in the stream, NOT the weak early ones!
+        selected_starts = [s["clip_start"] for s in selected]
+        self.assertIn(3600.0, selected_starts)
+        self.assertIn(7200.0, selected_starts)
+        self.assertIn(14400.0, selected_starts)
+
+        # Early weak moments (180s, 240s, 300s) must NOT be selected
+        self.assertNotIn(180.0, selected_starts)
+        self.assertNotIn(240.0, selected_starts)
+        self.assertNotIn(300.0, selected_starts)
+
+    # 35. Pre-Ranking: Never exceeds evaluation ceiling of 3
+    def test_35_pre_rank_candidates_never_exceeds_target_limit(self):
+        from candidate_discovery import pre_rank_candidates
+        many_candidates = [
+            {
+                "clip_start": i * 50.0,
+                "clip_end": i * 50.0 + 25.0,
+                "type": "DUAL_SIGNAL" if i % 2 == 0 else "AUDIO_ONLY",
+                "signals": ["audio_spike", "heatmap"] if i % 2 == 0 else ["audio_spike"],
+                "audio_spikes": [i * 50.0 + 5.0, i * 50.0 + 12.0],
+                "heatmap_value": 0.5 if i % 2 == 0 else 0.0,
+                "strength": 4.0,
+            }
+            for i in range(50)
+        ]
+
+        # Target 3
+        top_3 = pre_rank_candidates(many_candidates, target_count=3)
+        self.assertLessEqual(len(top_3), 3)
+        self.assertEqual(len(top_3), 3)
+
+    # 36. Pre-Ranking: Temporal separation prevents duplicate coverage of same event
+    def test_36_pre_rank_candidates_temporal_separation_avoids_cannibalization(self):
+        from candidate_discovery import pre_rank_candidates
+
+        # Candidate A and B are only 8 seconds apart (same event)
+        close_candidates = [
+            {
+                "clip_start": 500.0,
+                "clip_end": 530.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [510.0, 520.0],
+                "heatmap_value": 0.9,
+                "strength": 6.0,
+                "reason": "Climax Part 1",
+            },
+            {
+                "clip_start": 508.0,
+                "clip_end": 538.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike", "heatmap"],
+                "audio_spikes": [512.0, 522.0],
+                "heatmap_value": 0.88,
+                "strength": 5.9,
+                "reason": "Climax Part 2 (overlapping)",
+            },
+            {
+                "clip_start": 1200.0,
+                "clip_end": 1230.0,
+                "type": "DUAL_SIGNAL",
+                "signals": ["audio_spike"],
+                "audio_spikes": [1210.0],
+                "strength": 5.0,
+                "reason": "Distinct moment later",
+            },
+        ]
+
+        top_2 = pre_rank_candidates(close_candidates, target_count=2, min_separation_seconds=30.0)
+        self.assertEqual(len(top_2), 2)
+        starts = [c["clip_start"] for c in top_2]
+        # Only one of the overlapping moments (500.0 or 508.0) is picked, plus 1200.0
+        self.assertTrue(500.0 in starts or 508.0 in starts)
+        self.assertFalse(500.0 in starts and 508.0 in starts)
+        self.assertIn(1200.0, starts)
+
+    # 37. Pre-Ranking: Handles fewer than 3 candidates gracefully
+    def test_37_pre_rank_candidates_handles_fewer_than_target_gracefully(self):
+        from candidate_discovery import pre_rank_candidates
+        one_cand = [{"clip_start": 100.0, "clip_end": 130.0, "type": "AUDIO_ONLY", "strength": 3.0}]
+        res_1 = pre_rank_candidates(one_cand, target_count=3)
+        self.assertEqual(len(res_1), 1)
+
+        two_cands = [
+            {"clip_start": 100.0, "clip_end": 130.0, "type": "AUDIO_ONLY", "strength": 3.0},
+            {"clip_start": 200.0, "clip_end": 230.0, "type": "DUAL_SIGNAL", "strength": 4.0},
+        ]
+        res_2 = pre_rank_candidates(two_cands, target_count=3)
+        self.assertEqual(len(res_2), 2)
+
+        res_0 = pre_rank_candidates([], target_count=3)
+        self.assertEqual(res_0, [])
+
+    # 38. Pipeline candidate pre-ranking narrows 39 candidates to <= 3 before transcription
+    def test_38_pipeline_pre_ranking_narrows_to_at_most_3_before_transcription(self):
+        from test_pipeline import run_pipeline
+
+        thirty_nine_candidates = [
+            {
+                "signal": "audio_spike",
+                "clip_start": 100.0 + (i * 80.0),
+                "clip_end": 125.0 + (i * 80.0),
+                "strength": 8.0 if i == 25 else 2.0,  # Huge moment at index 25
+                "type": "DUAL_SIGNAL" if i == 25 else "AUDIO_ONLY",
+                "signals": ["audio_spike", "heatmap"] if i == 25 else ["audio_spike"],
+                "audio_spikes": [110.0 + (i * 80.0)],
+                "heatmap_value": 0.95 if i == 25 else 0.0,
+                "reason": "Massive PvP Climax" if i == 25 else f"Spike {i}",
+            }
+            for i in range(39)
+        ]
+
+        with patch("test_pipeline.get_configured_ingestion") as mock_ing:
+            mock_inst = MagicMock()
+            mock_inst.extract_metadata.return_value = {
+                "id": "vid_pre_rank",
+                "title": "Stream Pre-Rank Test",
+                "uploader": "DrDonut",
+                "duration": 5000,
+                "webpage_url": "https://youtube.com/watch?v=vid_pre_rank",
+            }
+            mock_inst.get_heatmap_peaks.return_value = []
+            mock_inst.download_audio.return_value = "dummy.m4a"
+            mock_ing.return_value = mock_inst
+
+            mock_peaks = [110.0 + (i * 80.0) for i in range(39)]
+            with patch("test_pipeline.detect_audio_peaks", return_value=mock_peaks):
+                with patch("test_pipeline.os.path.getsize", return_value=1024):
+                    with patch("candidate_discovery.fetch_source_captions", return_value=[]):
+                        with patch("candidate_discovery.detect_transcript_signals", return_value=[]):
+                            with patch("candidate_discovery.cluster_and_deduplicate_candidates", return_value=thirty_nine_candidates):
+                                with patch("test_pipeline.transcribe_candidate_context_audio") as mock_transcribe:
+                                    mock_transcribe.return_value = []
+                                    with patch("test_pipeline.evaluate_and_refine_candidates") as mock_eval:
+                                        mock_eval.return_value = []
+
+                                        res = run_pipeline(
+                                            youtube_url="https://youtube.com/watch?v=vid_pre_rank",
+                                            render_shorts=False,
+                                            publish=False,
+                                            skip_intro_seconds=0,
+                                        )
+
+                                        # Transcription stage must receive at most 3 candidates
+                                        mock_transcribe.assert_called_once()
+                                        cands_transcribed = mock_transcribe.call_args[1]["candidates"]
+                                        self.assertLessEqual(len(cands_transcribed), 3)
+
+                                        # Evaluation stage must receive at most 3 candidates
+                                        mock_eval.assert_called_once()
+                                        cands_evaluated = mock_eval.call_args[1]["candidates"]
+                                        self.assertLessEqual(len(cands_evaluated), 3)
+
+                                        # The top moment (index 25) must be included in the evaluated candidates
+                                        top_starts = [c["clip_start"] for c in cands_evaluated]
+                                        self.assertIn(100.0 + (25 * 80.0), top_starts)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
