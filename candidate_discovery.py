@@ -14,12 +14,14 @@ scores all candidates, and refines top-K candidates to reliably surface the stro
 viral moments across any stream without missing known high-performing climaxes.
 """
 
+import html
 import json
 import math
 import os
 import re
 import subprocess
 import urllib.request
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -50,9 +52,21 @@ def _parse_vtt_subtitles(vtt_text: str) -> List[Dict[str, Any]]:
     """Parses WebVTT subtitle text into timeline segments with word boundaries."""
     segments: List[Dict[str, Any]] = []
     cue_pattern = re.compile(
-        r"(?:(\d{2}):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d{2}):)?(\d{2}):(\d{2})\.(\d{3})"
+        r"(?:(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})|(\d{1,2}):(\d{2})\.(\d{3}))\s*-->\s*(?:(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})|(\d{1,2}):(\d{2})\.(\d{3}))"
     )
+
+    def _parse_ts(ts_match: re.Match, is_end: bool) -> float:
+        # Match groups: (h1, m1, s1, ms1, mm1, ss1, mss1, h2, m2, s2, ms2, mm2, ss2, mss2)
+        base = 7 if is_end else 0
+        h, m, s, ms, mm, ss, mss = ts_match.groups()[base:base + 7]
+        if m is not None and s is not None and ms is not None:
+            return (int(h or 0) * 3600) + (int(m) * 60) + int(s) + (int(ms) / 1000.0)
+        elif mm is not None and ss is not None and mss is not None:
+            return (int(mm) * 60) + int(ss) + (int(mss) / 1000.0)
+        return 0.0
+
     blocks = re.split(r"\n\s*\n", vtt_text)
+    prev_text = ""
     for block in blocks:
         lines = [line.strip() for line in block.splitlines() if line.strip()]
         timing_idx = -1
@@ -65,15 +79,22 @@ def _parse_vtt_subtitles(vtt_text: str) -> List[Dict[str, Any]]:
         m = cue_pattern.search(lines[timing_idx])
         if not m:
             continue
-        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
-        start_sec = (int(h1 or 0) * 3600) + (int(m1) * 60) + int(s1) + (int(ms1) / 1000.0)
-        end_sec = (int(h2 or 0) * 3600) + (int(m2) * 60) + int(s2) + (int(ms2) / 1000.0)
+        start_sec = _parse_ts(m, is_end=False)
+        end_sec = _parse_ts(m, is_end=True)
+        if end_sec <= start_sec:
+            end_sec = start_sec + 2.0
 
         text_lines = lines[timing_idx + 1:]
         raw_text = " ".join(text_lines)
         clean_text = re.sub(r"<[^>]+>", "", raw_text).strip()
+        clean_text = html.unescape(clean_text)
         if not clean_text or clean_text == "\n":
             continue
+
+        # Deduplicate rolling live auto-caption cues
+        if clean_text == prev_text:
+            continue
+        prev_text = clean_text
 
         raw_words = clean_text.split()
         dur = max(end_sec - start_sec, 0.5)
@@ -95,72 +116,152 @@ def _parse_vtt_subtitles(vtt_text: str) -> List[Dict[str, Any]]:
     return segments
 
 
+def _parse_xml_subtitles(xml_text: str) -> List[Dict[str, Any]]:
+    """Parses YouTube srv1/srv3/ttml XML subtitle text into standard timeline segments."""
+    segments: List[Dict[str, Any]] = []
+    try:
+        root = ET.fromstring(xml_text)
+        # 1. Format: srv1 <transcript><text start="1.2" dur="2.4">text</text></transcript>
+        for elem in root.iter("text"):
+            s_val = elem.get("start")
+            d_val = elem.get("dur", "2.0")
+            txt = "".join(elem.itertext()).strip()
+            txt = html.unescape(txt)
+            if s_val is not None and txt:
+                start_sec = float(s_val)
+                dur_sec = max(0.5, float(d_val))
+                raw_words = txt.split()
+                w_dur = dur_sec / max(len(raw_words), 1)
+                words = [
+                    {"word": w, "start": round(start_sec + i * w_dur, 2), "end": round(start_sec + (i + 1) * w_dur, 2)}
+                    for i, w in enumerate(raw_words)
+                ]
+                segments.append({
+                    "start": round(start_sec, 2),
+                    "end": round(start_sec + dur_sec, 2),
+                    "text": txt,
+                    "words": words,
+                })
+        if segments:
+            return segments
+
+        # 2. Format: srv3 <timedtext format="3"><body><p t="1230" d="2450">text</p></body></timedtext>
+        for elem in root.iter("p"):
+            t_ms = elem.get("t")
+            d_ms = elem.get("d", "2000")
+            txt = "".join(elem.itertext()).strip()
+            txt = html.unescape(txt)
+            if t_ms is not None and txt:
+                start_sec = float(t_ms) / 1000.0
+                dur_sec = max(0.5, float(d_ms) / 1000.0)
+                raw_words = txt.split()
+                w_dur = dur_sec / max(len(raw_words), 1)
+                words = [
+                    {"word": w, "start": round(start_sec + i * w_dur, 2), "end": round(start_sec + (i + 1) * w_dur, 2)}
+                    for i, w in enumerate(raw_words)
+                ]
+                segments.append({
+                    "start": round(start_sec, 2),
+                    "end": round(start_sec + dur_sec, 2),
+                    "text": txt,
+                    "words": words,
+                })
+    except Exception:
+        pass
+    return segments
+
+
 def fetch_source_captions(
     ingestion: YouTubeIngestion,
     video_url: str,
 ) -> List[Dict[str, Any]]:
-    """Fetches full-source captions from YouTube (automatic or manual) via yt-dlp json3 format.
+    """Fetches full-source captions from YouTube (automatic or manual) with robust multi-format fallback.
 
     Returns standard segment list: [{'start': float, 'end': float, 'text': str, 'words': [...]}]
     """
     import yt_dlp
 
-    ydl_opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "en-auto"],
-    }
-    if ingestion.cookies_file and os.path.exists(ingestion.cookies_file):
-        ydl_opts["cookiefile"] = ingestion.cookies_file
+    info = None
+    # 1. Reuse existing info cache if available from previous metadata extraction
+    if getattr(ingestion, "_info_cache", None):
+        cached = ingestion._info_cache
+        if cached.get("subtitles") or cached.get("automatic_captions"):
+            info = cached
+
+    # 2. If not cached, extract with robust yt-dlp options (cookies + player clients)
+    if info is None:
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "en-auto"],
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["ios", "android", "mweb", "web"],
+                    "player_skip": ["webpage", "configs"],
+                }
+            },
+            "js_runtimes": {
+                "node": {}
+            },
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        }
+        if hasattr(ingestion, "_apply_cookies"):
+            ingestion._apply_cookies(ydl_opts, custom_cookie_file=ingestion.cookies_file)
+        elif ingestion.cookies_file and os.path.exists(ingestion.cookies_file):
+            ydl_opts["cookiefile"] = ingestion.cookies_file
+
+        try:
+            if hasattr(ingestion, "_safe_youtube_dl"):
+                with ingestion._safe_youtube_dl(ydl_opts) as ydl:
+                    info = ydl.extract_info(video_url, download=False)
+            else:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(video_url, download=False)
+        except Exception as e:
+            print(f"  [candidate_discovery] Note: could not query captions via yt-dlp ({e})")
+            return []
+
+    if not info:
+        return []
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=False)
-            if not info:
-                return []
+        # Check manual subtitles first, then automatic captions
+        captions_dict = info.get("subtitles") or {}
+        if not any(k.startswith("en") for k in captions_dict.keys()):
+            captions_dict = info.get("automatic_captions") or {}
 
-            # Check manual subtitles first, then automatic captions
-            captions_dict = info.get("subtitles", {})
-            if "en" not in captions_dict:
-                captions_dict = info.get("automatic_captions", {})
+        en_subs = captions_dict.get("en", [])
+        if not en_subs:
+            # Try any English variant (en-US, en-GB, en-orig, etc.)
+            for k, subs in captions_dict.items():
+                if k.startswith("en"):
+                    en_subs = subs
+                    break
 
-            en_subs = captions_dict.get("en", [])
-            if not en_subs:
-                # Try any English variant (en-US, en-GB, etc.)
-                for k in captions_dict.keys():
-                    if k.startswith("en"):
-                        en_subs = captions_dict[k]
-                        break
+        if not en_subs:
+            return []
 
-            if not en_subs:
-                return []
+        # Find preferred format URLs in order: json3 -> vtt -> srv3 -> srv1 -> ttml
+        format_map: Dict[str, str] = {}
+        for fmt in en_subs:
+            ext = fmt.get("ext")
+            url = fmt.get("url")
+            if ext and url and ext not in format_map:
+                format_map[ext] = url
 
-            json3_url = None
-            vtt_url = None
-            for fmt in en_subs:
-                ext = fmt.get("ext")
-                if ext == "json3" and not json3_url:
-                    json3_url = fmt.get("url")
-                elif ext == "vtt" and not vtt_url:
-                    vtt_url = fmt.get("url")
+        req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-            if not json3_url and not vtt_url:
-                return []
-
-            if json3_url:
-                req = urllib.request.Request(
-                    json3_url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                )
+        # 1. Try json3 format
+        if "json3" in format_map:
+            try:
+                req = urllib.request.Request(format_map["json3"], headers=req_headers)
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-
                 events = data.get("events", [])
                 segments: List[Dict[str, Any]] = []
-
                 for ev in events:
                     start_ms = ev.get("tStartMs", 0)
                     dur_ms = ev.get("dDurationMs", 0)
@@ -168,7 +269,6 @@ def fetch_source_captions(
                     text = "".join(s.get("utf8", "") for s in segs).strip()
                     if not text or text == "\n":
                         continue
-
                     words: List[Dict[str, Any]] = []
                     for s in segs:
                         w_text = s.get("utf8", "").strip()
@@ -181,7 +281,6 @@ def fetch_source_captions(
                             "start": round(w_start, 2),
                             "end": round(w_start + 0.35, 2),
                         })
-
                     seg_start = start_ms / 1000.0
                     seg_end = (start_ms + dur_ms) / 1000.0
                     segments.append({
@@ -190,18 +289,37 @@ def fetch_source_captions(
                         "text": text,
                         "words": words,
                     })
+                if segments:
+                    return segments
+            except Exception:
+                pass
 
-                return segments
-            elif vtt_url:
-                req = urllib.request.Request(
-                    vtt_url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                )
+        # 2. Try WebVTT format
+        if "vtt" in format_map:
+            try:
+                req = urllib.request.Request(format_map["vtt"], headers=req_headers)
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     vtt_text = resp.read().decode("utf-8", errors="replace")
-                return _parse_vtt_subtitles(vtt_text)
-            else:
-                return []
+                vtt_segs = _parse_vtt_subtitles(vtt_text)
+                if vtt_segs:
+                    return vtt_segs
+            except Exception:
+                pass
+
+        # 3. Try XML formats (srv3, srv1, ttml)
+        for xml_ext in ["srv3", "srv1", "ttml"]:
+            if xml_ext in format_map:
+                try:
+                    req = urllib.request.Request(format_map[xml_ext], headers=req_headers)
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        xml_text = resp.read().decode("utf-8", errors="replace")
+                    xml_segs = _parse_xml_subtitles(xml_text)
+                    if xml_segs:
+                        return xml_segs
+                except Exception:
+                    pass
+
+        return []
     except Exception as e:
         print(f"  [candidate_discovery] Note: could not fetch YouTube auto captions ({e})")
         return []
@@ -832,12 +950,70 @@ def calculate_candidate_pre_score(
     return round(score, 2)
 
 
+def probe_candidate_transcripts(
+    audio_path: str,
+    candidates: List[Dict[str, Any]],
+    max_candidates: int = 6,
+    context_buffer_sec: float = 15.0,
+    model_size: str = "base",
+) -> List[Dict[str, Any]]:
+    """Inexpensively transcribes a bounded set of top candidate windows using local Whisper.
+
+    Prevents whole-stream transcription while supplying genuine dialogue evidence
+    for candidate pre-ranking when full-stream YouTube auto-captions are unavailable.
+    """
+    if not audio_path or not os.path.exists(audio_path) or not candidates:
+        return []
+
+    from test_pipeline import transcribe_candidate_context_audio
+
+    # Sort candidates by raw acoustic / heatmap score to find the top candidates to probe
+    scored_candidates = []
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        c_score = calculate_candidate_pre_score(c, transcript_segments=None)
+        c_copy = dict(c)
+        c_copy["pre_score"] = c_score
+        scored_candidates.append(c_copy)
+
+    scored_candidates.sort(
+        key=lambda c: (
+            -float(c.get("pre_score", 0.0)),
+            -len(c.get("signals") or []) if isinstance(c.get("signals"), (list, set, tuple)) else -int(c.get("signal_count", 1)),
+            -float(c.get("contrast") or c.get("max_contrast") or 0.0),
+            -len(c.get("audio_spikes") or []) if isinstance(c.get("audio_spikes"), (list, tuple)) else 0,
+            -float(c.get("heatmap_value") or 0.0),
+            -float(c.get("strength") or c.get("max_strength") or 0.0),
+            float(c.get("clip_start", 0.0)),
+        )
+    )
+
+    probe_targets = scored_candidates[:max_candidates]
+    print(f"  [Discovery Probe] Transcribing bounded context for top {len(probe_targets)} candidate window(s) with local Whisper...")
+
+    try:
+        segments = transcribe_candidate_context_audio(
+            full_audio_path=audio_path,
+            candidates=probe_targets,
+            model_size=model_size,
+            context_buffer_sec=context_buffer_sec,
+            max_candidates_to_transcribe=len(probe_targets),
+        )
+        return segments or []
+    except Exception as ex:
+        print(f"  [Discovery Probe] Notice: local Whisper probe skipped ({ex}).")
+        return []
+
+
 def pre_rank_candidates(
     candidates: List[Dict[str, Any]],
     target_count: int = 3,
     min_separation_seconds: float = 30.0,
     verbose: bool = True,
     transcript_segments: Optional[List[Dict[str, Any]]] = None,
+    audio_path: Optional[str] = None,
+    max_probe_candidates: int = 6,
 ) -> List[Dict[str, Any]]:
     """Deterministically pre-ranks the full candidate pool and selects at most target_count
     distinct, high-potential candidate windows across the stream before expensive
@@ -846,6 +1022,7 @@ def pre_rank_candidates(
     Enforces:
     - Inexpensive, deterministic scoring across all discovered candidates
     - Transcript awareness when captions/transcripts are available
+    - Bounded local transcription probing when full captions are missing
     - Coverage of high-potency moments throughout the entire timeline (not just the start)
     - Anti-cannibalization temporal separation between selected clips
     - Strict target_count ceiling (never exceeds target_count)
@@ -871,6 +1048,14 @@ def pre_rank_candidates(
     if not valid_cands:
         return []
 
+    # If full captions are missing and audio_path is provided, run bounded local probe
+    if (transcript_segments is None or len(transcript_segments) == 0) and audio_path and os.path.exists(audio_path):
+        transcript_segments = probe_candidate_transcripts(
+            audio_path=audio_path,
+            candidates=valid_cands,
+            max_candidates=max_probe_candidates,
+        )
+
     # Compute pre-score for each candidate (considering transcript context if available)
     scored_cands = []
     for cand in valid_cands:
@@ -885,6 +1070,8 @@ def pre_rank_candidates(
         c_copy["pre_score"] = p_score
         if cand_text:
             c_copy["transcript_text"] = cand_text
+        if transcript_segments:
+            c_copy["probed_transcript_segments"] = transcript_segments
         scored_cands.append(c_copy)
 
     # Sort deterministically:

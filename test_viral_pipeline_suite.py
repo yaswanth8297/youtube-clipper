@@ -10,6 +10,7 @@ Validates:
 """
 
 import unittest
+from unittest.mock import patch
 from channel_profile import load_channel_profile
 from viral_detector import (
     calculate_heuristic_viral_score,
@@ -646,6 +647,199 @@ class TestTranscriptAwareDiscoveryAndTitleIntegrity(unittest.TestCase):
         self.assertIn("standalone_score", scored)
         self.assertIn("title_candidates", scored)
         self.assertTrue(len(scored["title_candidates"]) >= 1)
+
+    def test_unsupported_title_claims_strict_health_and_survival(self):
+        """Verifies titles cannot claim exact health, survival stakes, or totem pops without evidence."""
+        from title_generator import verify_title_semantic_accuracy, generate_event_aware_titles
+
+        # 1. Title claiming One Heart & Survival with only totem/inventory chatter must be rejected
+        unsupported_health_title = "One Heart Remaining... Can He Survive This? 😱"
+        totem_inventory_transcript = (
+            "Look at Kirby or Gobber. They're entering their inventory and pressing their off into total mind instantly without thinking."
+        )
+        is_valid_health, violations = verify_title_semantic_accuracy(
+            title=unsupported_health_title,
+            transcript_text=totem_inventory_transcript,
+        )
+        self.assertFalse(is_valid_health, "One Heart title must be rejected when no health evidence exists")
+        self.assertTrue(any("One Heart" in v or "Survive" in v for v in violations))
+
+        # 2. Title claiming Popped Totem without pop evidence must be rejected
+        unsupported_pop_title = "He Popped His Totem In The Worst Possible Spot 💀"
+        is_valid_pop, violations_pop = verify_title_semantic_accuracy(
+            title=unsupported_pop_title,
+            transcript_text=totem_inventory_transcript,
+        )
+        self.assertFalse(is_valid_pop, "Popped Totem title must be rejected when no pop occurred")
+
+        # 3. When clip DOES explicitly contain health and survival dialogue, it is accepted
+        real_health_transcript = (
+            "Bro I am down to one heart! I have half a heart left! Can I survive this duel?!"
+        )
+        is_valid_real, _ = verify_title_semantic_accuracy(
+            title=unsupported_health_title,
+            transcript_text=real_health_transcript,
+        )
+        self.assertTrue(is_valid_real, "One Heart title must be accepted when clip has genuine health dialogue")
+
+        # 4. generate_event_aware_titles on totem/inventory banter produces grounded titles
+        best_title, title_cands, _ = generate_event_aware_titles(
+            transcript_text=totem_inventory_transcript,
+            visual_context="",
+            used_titles=[],
+        )
+        cand_titles = [c["title"] if isinstance(c, dict) else str(c) for c in title_cands]
+        self.assertNotIn(unsupported_health_title, cand_titles)
+        self.assertNotIn(unsupported_pop_title, cand_titles)
+        combined_titles = " ".join(cand_titles).lower()
+        self.assertTrue(
+            "inventory" in combined_titles or "hotkeys" in combined_titles or "buttons" in combined_titles or "stream" in combined_titles
+        )
+
+    def test_webvtt_and_xml_subtitle_parsing_fallback(self):
+        """Verifies WebVTT with varying timestamps and XML subtitle fallbacks parse cleanly."""
+        from candidate_discovery import _parse_vtt_subtitles, _parse_xml_subtitles
+
+        # WebVTT with MM:SS.mmm and HH:MM:SS.mmm, cue tags, and unescaping
+        vtt_sample = (
+            "WEBVTT\n\n"
+            "00:01:10.500 --> 00:01:14.200\n"
+            "<v Speaker>Hello &amp; welcome to the stream!<c> </c>\n\n"
+            "01:14.200 --> 01:17.800\n"
+            "What is he trying to craft? &lt;look&gt;\n\n"
+            "01:14.200 --> 01:17.800\n"
+            "What is he trying to craft? &lt;look&gt;\n"  # Duplicate rolling caption
+        )
+        vtt_segments = _parse_vtt_subtitles(vtt_sample)
+        self.assertEqual(len(vtt_segments), 2, "Rolling duplicate caption must be deduplicated")
+        self.assertAlmostEqual(vtt_segments[0]["start"], 70.5)
+        self.assertAlmostEqual(vtt_segments[1]["start"], 74.2)
+        self.assertIn("trying to craft", vtt_segments[1]["text"])
+        self.assertNotIn("<v", vtt_segments[0]["text"])
+
+        # XML srv1 format
+        srv1_sample = (
+            '<transcript>'
+            '<text start="10.5" dur="3.5">Watch out for that creeper!</text>'
+            '<text start="14.0" dur="2.0">Did he pop a totem?</text>'
+            '</transcript>'
+        )
+        srv1_segments = _parse_xml_subtitles(srv1_sample)
+        self.assertEqual(len(srv1_segments), 2)
+        self.assertEqual(srv1_segments[0]["text"], "Watch out for that creeper!")
+        self.assertAlmostEqual(srv1_segments[0]["start"], 10.5)
+
+        # XML srv3 format
+        srv3_sample = (
+            '<timedtext format="3"><body>'
+            '<p t="50000" d="4000">He is entering the nether portal</p>'
+            '</body></timedtext>'
+        )
+        srv3_segments = _parse_xml_subtitles(srv3_sample)
+        self.assertEqual(len(srv3_segments), 1)
+        self.assertAlmostEqual(srv3_segments[0]["start"], 50.0)
+        self.assertAlmostEqual(srv3_segments[0]["end"], 54.0)
+
+    def test_bounded_local_transcript_aware_pre_ranking_and_setup_penalty(self):
+        """Verifies bounded local probe provides dialogue evidence to penalize stream setup."""
+        from candidate_discovery import pre_rank_candidates, calculate_candidate_pre_score
+
+        # Candidate A: Stream setup / mic check (loud 15x audio spike)
+        cand_setup = {
+            "clip_start": 515.0,
+            "clip_end": 545.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 15.0,
+            "strength": 15.0,
+            "contrast": 10.0,
+            "max_contrast": 10.0,
+            "audio_spikes": [525.0, 530.0],
+            "spike_count": 2,
+        }
+
+        # Candidate B: Minecraft gameplay inquiry (moderate 6x audio spike)
+        cand_gameplay = {
+            "clip_start": 1960.0,
+            "clip_end": 1990.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 6.0,
+            "strength": 6.0,
+            "contrast": 4.0,
+            "max_contrast": 4.0,
+            "audio_spikes": [1970.0],
+            "spike_count": 1,
+        }
+
+        # Candidate C: High-stakes situation (moderate 5x audio spike)
+        cand_clutch = {
+            "clip_start": 2500.0,
+            "clip_end": 2530.0,
+            "type": "AUDIO_ONLY",
+            "signals": ["audio_spike"],
+            "max_strength": 5.0,
+            "strength": 5.0,
+            "contrast": 3.5,
+            "max_contrast": 3.5,
+            "audio_spikes": [2510.0],
+            "spike_count": 1,
+        }
+
+        transcript_segments = [
+            {"start": 516.0, "end": 540.0, "text": "let's see my main audio selected my main mic control audio check"},
+            {"start": 1961.0, "end": 1985.0, "text": "The marathon is not ending bro what is he trying to craft? What is he trying to craft?"},
+            {"start": 2501.0, "end": 2525.0, "text": "Wait what did you do? Look at his totem! No way bro!"},
+        ]
+
+        # 1. When pre-ranked with dialogue, cand_setup receives -30 pt penalty
+        score_setup = calculate_candidate_pre_score(cand_setup, transcript_segments=transcript_segments)
+        score_gameplay = calculate_candidate_pre_score(cand_gameplay, transcript_segments=transcript_segments)
+        self.assertLess(score_setup, score_gameplay, "Stream setup must score lower than genuine gameplay inquiry")
+
+        ranked = pre_rank_candidates(
+            candidates=[cand_setup, cand_gameplay, cand_clutch],
+            target_count=2,
+            min_separation_seconds=30.0,
+            transcript_segments=transcript_segments,
+            verbose=False,
+        )
+        self.assertEqual(len(ranked), 2)
+        selected_starts = [r["clip_start"] for r in ranked]
+        self.assertNotIn(515.0, selected_starts, "Stream setup spike must not take an evaluation slot")
+        self.assertIn(1960.0, selected_starts)
+
+        # 2. Bounded probe integration when captions are missing
+        with patch("candidate_discovery.probe_candidate_transcripts", return_value=transcript_segments) as mock_probe:
+            with patch("os.path.exists", return_value=True):
+                ranked_probed = pre_rank_candidates(
+                    candidates=[cand_setup, cand_gameplay, cand_clutch],
+                    target_count=2,
+                    audio_path="dummy_audio.m4a",
+                    max_probe_candidates=6,
+                    verbose=False,
+                )
+                mock_probe.assert_called_once()
+                self.assertEqual(len(ranked_probed), 2)
+                self.assertNotIn(515.0, [r["clip_start"] for r in ranked_probed])
+
+    def test_deterministic_candidate_selection_and_cap(self):
+        """Verifies deterministic ranking order and strict adherence to target limit <= 3."""
+        from candidate_discovery import pre_rank_candidates
+
+        cands = [
+            {"clip_start": i * 100.0, "clip_end": i * 100.0 + 25.0, "max_strength": (i % 5) + 1.0, "contrast": 2.0}
+            for i in range(1, 11)
+        ]
+
+        # Must never exceed target_count
+        top_3 = pre_rank_candidates(cands, target_count=3, verbose=False)
+        self.assertEqual(len(top_3), 3)
+
+        # Must be strictly deterministic across repeated invocations
+        top_3_repeat = pre_rank_candidates(cands, target_count=3, verbose=False)
+        self.assertEqual([c["clip_start"] for c in top_3], [c["clip_start"] for c in top_3_repeat])
+        self.assertEqual([c["pre_score"] for c in top_3], [c["pre_score"] for c in top_3_repeat])
 
 
 if __name__ == "__main__":

@@ -652,7 +652,9 @@ def run_pipeline(
         candidates=all_candidates,
         target_count=target_eval_count,
         min_separation_seconds=30.0,
-        transcript_segments=captions,
+        transcript_segments=captions if captions else None,
+        audio_path=audio_path if not captions else None,
+        max_probe_candidates=6,
     )
     if len(candidates_to_evaluate) > MAX_CANDIDATES_TO_EVALUATE:
         candidates_to_evaluate = candidates_to_evaluate[:MAX_CANDIDATES_TO_EVALUATE]
@@ -672,12 +674,21 @@ def run_pipeline(
     # Step 6: Whisper Transcription & Gemini LLM Curation
     print(f"\n[6/6] AI Editorial Filtering & Narrative Boundary Trimming (Gemini)...")
     t_tr0 = time.time()
-    transcript_segments = transcribe_candidate_context_audio(
-        full_audio_path=audio_path,
-        candidates=candidates_to_evaluate,
-        model_size="base",
-        max_candidates_to_transcribe=len(candidates_to_evaluate),
-    )
+    # Reuse acquired captions or bounded local probe segments to avoid redundant transcription
+    active_segments = captions or []
+    if not active_segments and candidates_to_evaluate:
+        for c in candidates_to_evaluate:
+            if c.get("probed_transcript_segments"):
+                active_segments = c["probed_transcript_segments"]
+                break
+    if not active_segments:
+        active_segments = transcribe_candidate_context_audio(
+            full_audio_path=audio_path,
+            candidates=candidates_to_evaluate,
+            model_size="base",
+            max_candidates_to_transcribe=len(candidates_to_evaluate),
+        )
+    transcript_segments = active_segments
     t_transcription = time.time() - t_tr0
 
     t_llm0 = time.time()

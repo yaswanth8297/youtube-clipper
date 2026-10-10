@@ -299,6 +299,41 @@ def verify_title_semantic_accuracy(
         if not has_loss:
             violations.append("Title claims 'Lost Everything' but clip contains no severe loss or wipe evidence.")
 
+    # 17. Specific Health claims ("one heart", "1 heart", "half a heart", "half heart", "single heart")
+    health_claims = ["one heart", "1 heart", "half a heart", "half heart", "single heart", "zero hearts"]
+    if any(hc in title_lower for hc in health_claims):
+        has_health = any(
+            h in full_context
+            for h in ["one heart", "1 heart", "half a heart", "half heart", "single heart", "hearts", "health", "hp", "low health"]
+        )
+        if not has_health:
+            violations.append("Title claims exact health ('One Heart'/'Half Heart') but clip contains no health or heart evidence.")
+
+    # 18. Survival stakes claims ("can he survive", "will he survive", "survive this", "survive?")
+    survival_phrases = ["can he survive", "will he survive", "survive this", "barely survived", "how did he survive", "survive?"]
+    if any(sp in title_lower for sp in survival_phrases) or ("survive" in title_lower and "survivor" not in title_lower and "survival mode" not in title_lower):
+        has_survival = any(
+            s in full_context
+            for s in [
+                "survive", "survived", "survival", "almost died", "barely made it",
+                "nearly died", "dead", "died", "death", "lethal", "escape", "escaped"
+            ]
+        )
+        if not has_survival:
+            violations.append("Title claims survival stakes ('Survive'/'Can He Survive') but clip contains no near-death, survival, or combat escape evidence.")
+
+    # 19. Totem pop claim ("popped his totem", "popped a totem")
+    if "popped" in title_lower and "totem" in title_lower:
+        has_pop = any(p in full_context for p in ["popped", "pop", "popping", "procced", "proc"])
+        if not has_pop:
+            violations.append("Title claims 'Popped Totem' but clip contains no totem pop evidence.")
+
+    # 20. Lifesteal claim ("lifesteal clutch", "lifesteal")
+    if "lifesteal" in title_lower:
+        has_ls = "lifesteal" in full_context or "heart steal" in full_context
+        if not has_ls:
+            violations.append("Title claims 'Lifesteal' but clip contains no lifesteal context.")
+
     return (len(violations) == 0), violations
 
 
@@ -675,10 +710,12 @@ def generate_event_titles_heuristic(
     elif category == "CRYSTAL_PVP":
         title_options = [
             "The Crystal PvP Clutch That Shocked Everyone 🔥",
-            "He Was Down To One Heart... Then He Did This ⚡",
             "The Most Intense Crystal Duel In Minecraft History 💀",
+            "When A Split Second Decides The Crystal Duel ⚡",
             "This Situation Spiraled Out Of Control Fast 💀",
         ]
+        if any(h in summary_lower for h in ["one heart", "1 heart", "half heart"]):
+            title_options.insert(1, "He Was Down To One Heart... Then He Did This ⚡")
 
     # 6. Situational Bounty & Manhunt Events
     elif category == "BOUNTY":
@@ -785,12 +822,46 @@ def generate_event_titles_heuristic(
                     "The Most Bizarre Crafting Recipe In Minecraft 👀",
                     "He Spent 5 Minutes Trying To Craft This 😭",
                 ])
-        elif "totem" in t_lower or "hearts" in t_lower or "lifesteal" in t_lower:
-            title_options.extend([
-                "He Popped His Totem In The Worst Possible Spot 💀",
-                "The Lifesteal Clutch Nobody Saw Coming 🔥",
-                "One Heart Remaining... Can He Survive This? 😱",
-            ])
+        elif any(k in t_lower for k in ["totem", "hearts", "heart", "lifesteal", "inventory", "buttons"]):
+            # Only add exact health claims if explicit health dialogue exists
+            if any(h in t_lower for h in ["one heart", "1 heart", "half heart", "half a heart"]):
+                if any(s in t_lower for s in ["survive", "survived", "survival", "die", "died", "kill"]):
+                    title_options.append("One Heart Remaining... Can He Survive This? 😱")
+                else:
+                    title_options.append("Down To One Heart In Minecraft SMP 🔥")
+
+            # Only add lifesteal claims if lifesteal/heart steal is explicitly discussed
+            if "lifesteal" in t_lower or "heart steal" in t_lower:
+                title_options.extend([
+                    "The Lifesteal Clutch Nobody Saw Coming 🔥",
+                    "High-Stakes Lifesteal SMP Gameplay ⚡",
+                ])
+
+            # Only add totem pop claims if popping/using totem is explicitly mentioned
+            if "totem" in t_lower:
+                if any(p in t_lower for p in ["popped", "pop", "popping"]):
+                    title_options.extend([
+                        "He Popped His Totem In The Worst Possible Spot 💀",
+                        "The Most Emergency Totem Pop On Stream 😱",
+                    ])
+                elif any(inv in t_lower for inv in ["inventory", "buttons", "mind", "off"]):
+                    title_options.extend([
+                        "When Totem Hotkeys Decide The Whole Fight ⚡",
+                        "Rapid Inventory Swaps In The Middle Of Battle 👀",
+                        "He Struggled With Basic Inventory Controls 😭",
+                    ])
+                else:
+                    title_options.extend([
+                        "When Totem Timing Decides Everything In Minecraft ⚡",
+                        "A High-Stakes Totem Moment In Minecraft SMP 👀",
+                    ])
+
+            if any(b in t_lower for b in ["inventory", "buttons"]):
+                title_options.extend([
+                    "He Struggled With Basic Inventory Controls 😭",
+                    "When You Forget Which Buttons Do What In Game 💀",
+                    "The Most Confusing Gameplay Moment On Stream 👀",
+                ])
         elif any(k in t_lower for k in ["mic", "my main mic", "problems every stream", "audio"]):
             title_options.extend([
                 "Why Does This Happen Every Single Stream? 😭",
