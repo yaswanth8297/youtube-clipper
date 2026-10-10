@@ -409,7 +409,7 @@ def run_pipeline(
     threshold_factor: float = 2.5,
     min_gap_seconds: float = 30.0,
     skip_intro_seconds: float = 180.0,
-    max_shorts: int = 5,
+    max_shorts: int = 3,
     top_heatmap_n: int = 25,
     render_shorts: bool = True,
     gemini_api_key: Optional[str] = None,
@@ -600,7 +600,8 @@ def run_pipeline(
         print("  No highlight candidates found with current thresholds.")
         return {}
 
-    target_eval_count = min(len(all_candidates), 20)
+    MAX_CANDIDATES_TO_EVALUATE = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+    target_eval_count = min(len(all_candidates), max_shorts, MAX_CANDIDATES_TO_EVALUATE)
 
     dual_cands = [c for c in all_candidates if c.get("type") == "DUAL_SIGNAL"]
     heatmap_cands = [c for c in all_candidates if c.get("type") == "HEATMAP_ONLY"]
@@ -612,7 +613,7 @@ def run_pipeline(
     ]
 
     selected_cands: List[Dict[str, Any]] = []
-    selected_cands.extend(dual_cands)
+    selected_cands.extend(dual_cands[:target_eval_count])
 
     slots_left = target_eval_count - len(selected_cands)
     if slots_left > 0:
@@ -656,6 +657,8 @@ def run_pipeline(
             continue
 
     candidates_to_evaluate = valid_selected[:target_eval_count]
+    if len(candidates_to_evaluate) > MAX_CANDIDATES_TO_EVALUATE:
+        candidates_to_evaluate = candidates_to_evaluate[:MAX_CANDIDATES_TO_EVALUATE]
     candidates_to_evaluate.sort(key=lambda c: float(c.get("clip_start", 0.0)))
 
     if not candidates_to_evaluate:
@@ -884,7 +887,7 @@ def main():
     parser.add_argument("--threshold", type=float, default=2.5, help="RMS energy threshold factor over average volume (default: 2.5)")
     parser.add_argument("--gap", type=float, default=30.0, help="Minimum gap between audio peaks in seconds (default: 30.0)")
     parser.add_argument("--skip-intro", type=float, default=180.0, help="Seconds to ignore at start for lobby suppression (default: 180.0)")
-    parser.add_argument("--max-shorts", type=int, default=5, help="Maximum number of approved Shorts to render (default: 5)")
+    parser.add_argument("--max-shorts", type=int, default=3, help="Maximum number of approved Shorts to render (default: 3)")
     parser.add_argument("--api-key", type=str, default=None, help="Google Gemini API key")
     parser.add_argument("--model", type=str, default=None, help=f"Gemini model for curation (default: GEMINI_MODEL env or {DEFAULT_GEMINI_MODEL})")
     parser.add_argument("--min-score", type=float, default=7.5, help="Minimum viral score threshold for LLM approval (default: 7.5)")

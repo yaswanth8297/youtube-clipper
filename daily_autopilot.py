@@ -800,6 +800,14 @@ def print_drdonut_daily_report(
 # 5. End-to-End Autopilot Execution (Single-Source Daily Workflow)
 # ==============================================================================
 
+def assert_publishing_guarded(publish: bool, context: str = "") -> None:
+    """Hard publishing guard ensuring YouTube upload operations are never attempted in dry-run mode."""
+    if not publish:
+        raise RuntimeError(
+            f"Hard Publishing Guard Violation: attempted to invoke YouTube upload while publish=False ({context})"
+        )
+
+
 def run_daily_autopilot(
     youtube_url: Optional[str] = None,
     channel_id: str = DEFAULT_CHANNEL_ID,
@@ -811,7 +819,7 @@ def run_daily_autopilot(
     upload_cooldown: int = 120,
     layout: str = "split",
     privacy: str = "public",
-    publish: bool = True,
+    publish: bool = False,
     state_file: str = PROCESSED_FILE,
     downloads_dir: str = "downloads",
     output_dir: str = "output",
@@ -909,12 +917,17 @@ def run_daily_autopilot(
     print(f"  * State File         : {os.path.abspath(state_file)}")
     print("=" * 80 + "\n")
 
+    if not publish:
+        print("[Autopilot] Operating in SAFE DRY-RUN mode (publish=False). YouTube upload method will NOT be invoked.")
+    else:
+        print(f"[Autopilot] Operating in PRODUCTION publishing mode (publish=True). YouTube upload is ENABLED ({privacy.upper()}).")
+
     # RULE 2: Process ONLY that source. Do not move to a second source.
     print(f"[Autopilot] Processing selected source stream: {src_id} ('{src_title}')...")
     try:
         pipeline_result = run_pipeline(
             youtube_url=src_url,
-            max_shorts=20,
+            max_shorts=min(max_shorts, 3),
             min_viral_score=75.0,
             layout=layout,
             gemini_api_key=gemini_api_key,
@@ -985,6 +998,7 @@ def run_daily_autopilot(
 
     publisher = None
     if publish and final_selected:
+        assert_publishing_guarded(publish, "Publisher Initialization")
         try:
             from publisher import YouTubePublisher
             client_secrets_file = "client_secrets.json" if os.path.exists("client_secrets.json") else "client_secret.json"
@@ -1034,6 +1048,7 @@ def run_daily_autopilot(
 
         # Section 8: INCREMENTAL UPLOAD - publish immediately once validated
         if publish:
+            assert_publishing_guarded(publish, f"Short #{idx}")
             if not publisher:
                 print(f"[Autopilot Publishing] Error: Publisher is not initialized. Cannot upload Short #{idx}.")
                 failed_count += 1
@@ -1264,10 +1279,17 @@ def main():
         help="YouTube privacy status: 'public', 'unlisted', or 'private' (default: public)",
     )
     parser.add_argument(
+        "--publish",
+        action="store_true",
+        dest="publish",
+        default=False,
+        help="Explicitly opt-in to publish rendered shorts to YouTube (default: False / safe dry-run)",
+    )
+    parser.add_argument(
         "--no-publish",
         action="store_false",
         dest="publish",
-        help="Render shorts locally without publishing to YouTube",
+        help="Render shorts locally without publishing to YouTube (safe dry-run mode)",
     )
     parser.add_argument(
         "--keep-output",

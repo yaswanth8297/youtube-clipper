@@ -1080,6 +1080,12 @@ def evaluate_and_refine_candidates(
             print(f"  * Candidate #{idx:02d} validation error ({e}). Skipping candidate.")
             continue
 
+    # Enforce strict candidate limit at candidate-selection/evaluation boundary for local scoring and Gemini
+    max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+    if len(valid_candidates) > max_candidates_limit:
+        print(f"[LLM Curator] Enforcing candidate limit: capping from {len(valid_candidates)} to {max_candidates_limit} at evaluation boundary.")
+        valid_candidates = valid_candidates[:max_candidates_limit]
+
     total_candidates = len(valid_candidates)
     if not valid_candidates:
         return []

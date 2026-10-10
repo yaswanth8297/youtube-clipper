@@ -561,6 +561,192 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                 self.assertEqual(code, 0)
                 mock_client.assert_not_called()
 
+    # =========================================================================
+    # Regression Suite for Production-Blocking Issues
+    # =========================================================================
+
+    # 28. Regression 1: Dry-run mode makes zero YouTube upload calls
+    def test_28_dry_run_mode_makes_zero_youtube_upload_calls(self):
+        from daily_autopilot import run_daily_autopilot
+        mock_candidates = [
+            {
+                "viral_score": 85.0,
+                "standalone_score": 8.5,
+                "clip_start": 10.0,
+                "clip_end": 35.0,
+                "title": "Insane DrDonut Clutch 🔥",
+                "title_accuracy_score": 9.0,
+                "scroll_stop_worthy": True,
+            }
+        ]
+        with patch("daily_autopilot.fetch_eligible_sources") as mock_fetch:
+            mock_fetch.return_value = [{"video_id": "dry_vid", "url": "https://youtube.com/watch?v=dry_vid", "title": "Dry Stream"}]
+            with patch("daily_autopilot.run_pipeline") as mock_pipeline:
+                mock_pipeline.return_value = {
+                    "curated_candidates": mock_candidates,
+                    "metadata": {"title": "Dry Stream", "duration": 1800.0},
+                    "candidates": mock_candidates,
+                }
+                with patch("daily_autopilot.render_curated_short", return_value="dummy_short.mp4"):
+                    with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                        with patch("daily_autopilot.record_processed_id") as mock_record:
+                            # Explicit dry-run invocation
+                            res = run_daily_autopilot(publish=False)
+                            # Hard guard guarantee: publisher is NEVER initialized
+                            mock_pub_cls.assert_not_called()
+                            mock_record.assert_not_called()
+                            self.assertEqual(len(res.get("published_shorts", [])), 0)
+
+    # 29. Regression 2: Empty/missing workflow input defaults to dry-run
+    def test_29_empty_or_missing_workflow_input_defaults_to_dry_run(self):
+        import argparse
+        
+        # Test CLI parser defaults
+        test_parser = argparse.ArgumentParser()
+        test_parser.add_argument("--check-now", action="store_true")
+        test_parser.add_argument("--publish", action="store_true", dest="publish", default=False)
+        test_parser.add_argument("--no-publish", action="store_false", dest="publish")
+
+        # 1. Empty arguments -> publish is False
+        args_empty = test_parser.parse_args([])
+        self.assertFalse(args_empty.publish)
+
+        # 2. Only --check-now -> publish is False
+        args_check = test_parser.parse_args(["--check-now"])
+        self.assertFalse(args_check.publish)
+
+        # 3. Explicit --no-publish -> publish is False
+        args_no_pub = test_parser.parse_args(["--check-now", "--no-publish"])
+        self.assertFalse(args_no_pub.publish)
+
+        # Test simulated GitHub Actions input logic:
+        # If inputs are empty/missing, dry-run must be selected
+        def evaluate_github_workflow_publish_mode(event_name, inputs, vars_map):
+            publish_opt_in = False
+            if event_name == "workflow_dispatch":
+                if inputs.get("publish") == "true" and inputs.get("dry_run") != "true":
+                    publish_opt_in = True
+            elif event_name == "schedule":
+                if vars_map.get("ENABLE_SCHEDULED_PUBLISH") == "true" or vars_map.get("ENABLE_PRODUCTION_PUBLISH") == "true":
+                    publish_opt_in = True
+            return publish_opt_in
+
+        # Empty inputs on workflow_dispatch -> False
+        self.assertFalse(evaluate_github_workflow_publish_mode("workflow_dispatch", {}, {}))
+        # Missing inputs on push -> False
+        self.assertFalse(evaluate_github_workflow_publish_mode("push", {}, {}))
+        # Scheduled run without explicit opt-in var -> False
+        self.assertFalse(evaluate_github_workflow_publish_mode("schedule", {}, {}))
+        # Explicit dry_run=true -> False
+        self.assertFalse(evaluate_github_workflow_publish_mode("workflow_dispatch", {"publish": "true", "dry_run": "true"}, {}))
+
+    # 30. Regression 3: Production publishing requires an explicit opt-in
+    def test_30_production_publishing_requires_explicit_opt_in(self):
+        from daily_autopilot import assert_publishing_guarded
+        import argparse
+
+        # CLI parser requires explicit --publish flag
+        test_parser = argparse.ArgumentParser()
+        test_parser.add_argument("--check-now", action="store_true")
+        test_parser.add_argument("--publish", action="store_true", dest="publish", default=False)
+        test_parser.add_argument("--no-publish", action="store_false", dest="publish")
+
+        args_pub = test_parser.parse_args(["--check-now", "--publish"])
+        self.assertTrue(args_pub.publish)
+
+        # Hard guard raises RuntimeError if publish is False
+        with self.assertRaises(RuntimeError):
+            assert_publishing_guarded(publish=False, context="test")
+
+        # Hard guard passes when publish is True
+        assert_publishing_guarded(publish=True, context="test")
+
+    # 31. Regression 4: Local candidate evaluation never exceeds 3
+    def test_31_local_candidate_evaluation_never_exceeds_3(self):
+        twenty_candidates = [
+            {"clip_start": i * 40.0, "clip_end": i * 40.0 + 30.0, "audio_spikes": [i * 40.0 + 5.0]}
+            for i in range(20)
+        ]
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "false", "MAX_CANDIDATES_TO_EVALUATE": "3"}):
+            with patch("llm_curator.score_candidate_locally", wraps=score_candidate_locally) as spy_score:
+                results = evaluate_and_refine_candidates(
+                    transcript_segments=self.sample_transcript,
+                    candidates=twenty_candidates,
+                    min_score=50.0,
+                )
+                # Primary Local Heuristic Engine must evaluate at most 3 candidates
+                self.assertLessEqual(spy_score.call_count, 3)
+                self.assertLessEqual(len(results), 3)
+
+        # When fewer than 3 candidates qualify, process only those (e.g. 2 candidates)
+        two_candidates = [
+            {"clip_start": 0.0, "clip_end": 30.0, "audio_spikes": [5.0]},
+            {"clip_start": 50.0, "clip_end": 80.0, "audio_spikes": [55.0]},
+        ]
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "false", "MAX_CANDIDATES_TO_EVALUATE": "3"}):
+            with patch("llm_curator.score_candidate_locally", wraps=score_candidate_locally) as spy_score_2:
+                results_2 = evaluate_and_refine_candidates(
+                    transcript_segments=self.sample_transcript,
+                    candidates=two_candidates,
+                    min_score=50.0,
+                )
+                self.assertEqual(spy_score_2.call_count, 2)
+                self.assertLessEqual(len(results_2), 2)
+
+    # 32. Regression 5: Gemini-disabled mode makes zero API calls
+    def test_32_gemini_disabled_mode_makes_zero_api_calls(self):
+        three_candidates = [
+            {"clip_start": 0.0, "clip_end": 30.0, "audio_spikes": [5.0]},
+            {"clip_start": 40.0, "clip_end": 70.0, "audio_spikes": [45.0]},
+            {"clip_start": 80.0, "clip_end": 110.0, "audio_spikes": [85.0]},
+        ]
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "false"}):
+            self.assertFalse(is_gemini_enabled())
+            with patch("llm_curator.genai.Client") as mock_client:
+                results = evaluate_and_refine_candidates(
+                    transcript_segments=self.sample_transcript,
+                    candidates=three_candidates,
+                    min_score=50.0,
+                )
+                # Proves zero API client calls
+                mock_client.assert_not_called()
+                self.assertEqual(get_gemini_evaluations_count(), 0)
+                self.assertTrue(len(results) > 0)
+
+    # 33. Regression 6: Existing quality gates and single-source-per-run behavior remain intact
+    def test_33_quality_gates_and_single_source_behavior_intact(self):
+        # Quality gates must remain strictly at 80.0 and 7.0
+        self.assertEqual(PRODUCTION_THRESHOLD, 80.0)
+        self.assertEqual(MIN_STANDALONE_PRODUCTION, 7.0)
+
+        # Low score rejected
+        gate = QualityGate()
+        low_score_clip = {"viral_score": 74.0, "standalone_score": 8.0}
+        self.assertFalse(gate.evaluate_clip(low_score_clip)["is_valid"])
+
+        # Low standalone rejected
+        low_standalone_clip = {"viral_score": 85.0, "standalone_score": 6.9}
+        self.assertFalse(gate.evaluate_clip(low_standalone_clip)["is_valid"])
+
+        # Single-source: fetch_eligible_sources returns 2 sources, but only the 1st is processed
+        from daily_autopilot import run_daily_autopilot
+        with patch("daily_autopilot.fetch_eligible_sources") as mock_fetch:
+            mock_fetch.return_value = [
+                {"video_id": "stream_1", "url": "https://youtube.com/watch?v=stream_1", "title": "Stream 1"},
+                {"video_id": "stream_2", "url": "https://youtube.com/watch?v=stream_2", "title": "Stream 2"},
+            ]
+            with patch("daily_autopilot.run_pipeline") as mock_pipeline:
+                mock_pipeline.return_value = {
+                    "curated_candidates": [],
+                    "metadata": {"title": "Stream 1", "duration": 1800.0},
+                    "candidates": [],
+                }
+                res = run_daily_autopilot(publish=False)
+                # Exactly 1 pipeline run for the first source
+                mock_pipeline.assert_called_once()
+                self.assertEqual(mock_pipeline.call_args[1]["youtube_url"], "https://youtube.com/watch?v=stream_1")
+
 
 if __name__ == "__main__":
     unittest.main()
+

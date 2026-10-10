@@ -5,10 +5,15 @@ on:
     - cron: '0 12 * * *'
   workflow_dispatch:
     inputs:
+      publish:
+        description: 'Explicit opt-in: publish to YouTube (default: false)'
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: 'Manual dry run (do not publish)'
         required: false
-        default: false
+        default: true
         type: boolean
   push:
     branches:
@@ -107,6 +112,7 @@ jobs:
           echo "GEMINI_ENABLED=${{ vars.GEMINI_ENABLED || 'false' }}" >> .env
           echo "GEMINI_MAX_PER_RUN=${{ vars.GEMINI_MAX_PER_RUN || '3' }}" >> .env
           echo "GEMINI_MAX_DAILY_EVALUATIONS=${{ vars.GEMINI_MAX_DAILY_EVALUATIONS || '3' }}" >> .env
+          echo "MAX_CANDIDATES_TO_EVALUATE=${{ vars.MAX_CANDIDATES_TO_EVALUATE || '3' }}" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
           echo "$TOKEN_DATA" > token.json
           echo "$COOKIES_DATA" > cookies.txt
@@ -146,6 +152,7 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
+          MAX_CANDIDATES_TO_EVALUATE: ${{ vars.MAX_CANDIDATES_TO_EVALUATE || '3' }}
         run: |
           echo "=== Python version ==="
           python --version
@@ -153,13 +160,34 @@ jobs:
           echo "=== Testing imports ==="
           python -u -c "import daily_autopilot; print('daily_autopilot import: OK')"
           
-          echo "=== Starting pipeline ==="
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            echo "Running in manual dry-run mode (--no-publish)"
-            python daily_autopilot.py --check-now --no-publish
+          echo "=== Evaluating publishing authorization ==="
+          PUBLISH_OPT_IN="false"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.event.inputs.publish }}" = "true" ] && [ "${{ github.event.inputs.dry_run }}" != "true" ]; then
+              echo "Manual workflow dispatch requested publishing with publish=true."
+              PUBLISH_OPT_IN="true"
+            else
+              echo "Manual workflow dispatch did not opt-in to publishing."
+            fi
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ vars.ENABLE_SCHEDULED_PUBLISH }}" = "true" ] || [ "${{ vars.ENABLE_PRODUCTION_PUBLISH }}" = "true" ]; then
+              echo "Scheduled workflow has explicit repository variable authorization for publishing."
+              PUBLISH_OPT_IN="true"
+            else
+              echo "Scheduled workflow does not have explicit publishing variable enabled."
+            fi
           else
-            echo "Running in PRODUCTION publishing mode"
-            python daily_autopilot.py --check-now
+            echo "Event '${{ github.event_name }}' strictly defaults to safe dry-run mode."
+          fi
+
+          echo "=== Starting pipeline ==="
+          if [ "$PUBLISH_OPT_IN" = "true" ]; then
+            echo "Running in PRODUCTION publishing mode (explicit opt-in verified)"
+            python daily_autopilot.py --check-now --publish
+          else
+            echo "Running in SAFE DRY-RUN mode (--no-publish)"
+            python daily_autopilot.py --check-now --no-publish
           fi
 
       - name: Commit Processed Stream & Learning State
