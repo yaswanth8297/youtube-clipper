@@ -113,28 +113,29 @@ class TestProductionReadiness(unittest.TestCase):
         mock_client.models.get.side_effect = Exception("404 NOT_FOUND - models/gemini-1.5-flash not found")
         mock_client.models.list.return_value = []
 
-        with self.assertRaises(GeminiModelConfigError):
-            validate_gemini_model(
-                model_name="gemini-3.8-flash",
-                client=mock_client,
-                probe=True,
-                use_cache=False,
-            )
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            with self.assertRaises(GeminiModelConfigError):
+                validate_gemini_model(
+                    model_name="gemini-3.8-flash",
+                    client=mock_client,
+                    probe=True,
+                    use_cache=False,
+                )
 
-        # In candidate evaluation: fatal Gemini 404 error must raise, not silently continue
-        mock_client.models.generate_content.side_effect = Exception("404 NOT_FOUND")
-        sample_transcript = [{"start": 0.0, "end": 10.0, "text": "Hello world"}]
-        sample_candidates = [{"clip_start": 0.0, "clip_end": 10.0}]
+            # In candidate evaluation: fatal Gemini 404 error must raise, not silently continue
+            mock_client.models.generate_content.side_effect = Exception("404 NOT_FOUND")
+            sample_transcript = [{"start": 0.0, "end": 10.0, "text": "Hello world"}]
+            sample_candidates = [{"clip_start": 0.0, "clip_end": 10.0}]
 
-        with patch("llm_curator.genai.Client", return_value=mock_client):
-            with patch("llm_curator.get_gemini_api_key", return_value="test_key"):
-                with self.assertRaises(GeminiModelConfigError):
-                    evaluate_and_refine_candidates(
-                        sample_transcript,
-                        sample_candidates,
-                        api_key="test_key",
-                        model_name="gemini-3.8-flash",
-                    )
+            with patch("llm_curator.genai.Client", return_value=mock_client):
+                with patch("llm_curator.get_gemini_api_key", return_value="test_key"):
+                    with self.assertRaises(GeminiModelConfigError):
+                        evaluate_and_refine_candidates(
+                            sample_transcript,
+                            sample_candidates,
+                            api_key="test_key",
+                            model_name="gemini-3.8-flash",
+                        )
 
     # =========================================================================
     # 2. No list index out of range crash

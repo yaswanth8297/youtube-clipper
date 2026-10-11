@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 from llm_curator import (
@@ -204,7 +205,8 @@ class TestLLMCurator(unittest.TestCase):
         mock_api = MagicMock()
         mock_api.side_effect = Exception("429 RESOURCE_EXHAUSTED: Quota exceeded")
 
-        result = limiter.execute_with_retry(mock_api)
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            result = limiter.execute_with_retry(mock_api)
         # On 429, execute_with_retry must NOT retry repeatedly; it must return None and disable Gemini
         self.assertIsNone(result)
         self.assertEqual(limiter.gemini_retry_count, 0)
@@ -223,13 +225,13 @@ class TestLLMCurator(unittest.TestCase):
             "SUCCESS_RESPONSE",
         ]
 
-        result = limiter.execute_with_retry(mock_api)
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            result = limiter.execute_with_retry(mock_api)
         self.assertEqual(result, "SUCCESS_RESPONSE")
         self.assertEqual(limiter.gemini_retry_count, 1)
         self.assertEqual(limiter.gemini_success_count, 1)
 
     def test_rpm_delay_pacing(self):
-        import os
         import time
         from llm_curator import compute_rpm_delay, GeminiRateLimiter
 
@@ -253,7 +255,8 @@ class TestLLMCurator(unittest.TestCase):
         mock_api = MagicMock()
         mock_api.side_effect = Exception("403 Forbidden")
 
-        result = limiter.execute_with_retry(mock_api, candidate_count=3)
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            result = limiter.execute_with_retry(mock_api, candidate_count=3)
         self.assertIsNone(result)
         self.assertEqual(limiter.gemini_failed_count, 3)
         self.assertTrue(is_gemini_disabled_for_run())
@@ -270,18 +273,19 @@ class TestLLMCurator(unittest.TestCase):
             {"clip_start": 15.0, "clip_end": 35.0, "audio_spikes": [18.0], "heatmap_value": 0.8},
         ]
 
-        with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
-            with patch("llm_curator.genai.Client", return_value=mock_client):
-                results = evaluate_and_refine_candidates(
-                    self.sample_transcript,
-                    candidates,
-                    api_key="fake_key",
-                    min_score=75.0,
-                )
-                # When Gemini 429s, system must NOT crash or return empty;
-                # it must fall back to local heuristic scoring!
-                self.assertGreaterEqual(len(results), 1)
-                self.assertGreaterEqual(results[0]["viral_score"], 75.0)
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
+                with patch("llm_curator.genai.Client", return_value=mock_client):
+                    results = evaluate_and_refine_candidates(
+                        self.sample_transcript,
+                        candidates,
+                        api_key="fake_key",
+                        min_score=75.0,
+                    )
+                    # When Gemini 429s, system must NOT crash or return empty;
+                    # it must fall back to local heuristic scoring!
+                    self.assertGreaterEqual(len(results), 1)
+                    self.assertGreaterEqual(results[0]["viral_score"], 75.0)
 
     @patch("time.sleep")
     @patch("llm_curator.validate_gemini_model")
@@ -313,18 +317,19 @@ class TestLLMCurator(unittest.TestCase):
             {"clip_start": 15.0, "clip_end": 30.0, "audio_spikes": [18.5], "heatmap_value": 0.85}
         ]
 
-        with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
-            with patch("llm_curator.genai.Client", return_value=mock_client):
-                results = evaluate_and_refine_candidates(
-                    self.sample_transcript,
-                    candidates,
-                    api_key="fake_key",
-                    min_score=75.0,
-                )
-                self.assertEqual(len(results), 1)
-                self.assertEqual(results[0]["viral_score"], 88.5)
-                self.assertEqual(results[0]["standalone_score"], 9.0)
-                self.assertEqual(results[0]["title"], "He Thought This Would Actually Work 💀")
+        with patch.dict(os.environ, {"GEMINI_ENABLED": "true"}):
+            with patch("llm_curator.get_gemini_api_key", return_value="fake_key"):
+                with patch("llm_curator.genai.Client", return_value=mock_client):
+                    results = evaluate_and_refine_candidates(
+                        self.sample_transcript,
+                        candidates,
+                        api_key="fake_key",
+                        min_score=75.0,
+                    )
+                    self.assertEqual(len(results), 1)
+                    self.assertEqual(results[0]["viral_score"], 88.5)
+                    self.assertEqual(results[0]["standalone_score"], 9.0)
+                    self.assertEqual(results[0]["title"], "He Thought This Would Actually Work 💀")
 
 
 

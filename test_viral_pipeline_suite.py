@@ -10,6 +10,7 @@ Validates:
 """
 
 import unittest
+from typing import Any, cast
 from unittest.mock import patch
 from channel_profile import load_channel_profile
 from viral_detector import (
@@ -367,19 +368,27 @@ class TestIngestionFormatRobustness(unittest.TestCase):
         slice_start = 1933.0  # 15s buffer before cand_start
 
         # Whisper outputs local timestamps relative to sliced file: [15.0s -> 20.0s]
-        mock_slice_segments = [
+        mock_slice_segments: list[dict[str, Any]] = [
             {"start": 15.0, "end": 20.0, "text": "What is he trying to craft?", "words": [{"word": "What", "start": 15.0, "end": 15.4}]},
             {"start": 21.0, "end": 27.0, "text": "He found an unraided base", "words": [{"word": "He", "start": 21.0, "end": 21.3}]},
         ]
 
         # transcribe_candidate_context_audio offsets segments by slice_start
-        aligned_segments = []
+        aligned_segments: list[dict[str, Any]] = []
         for s in mock_slice_segments:
+            seg_words = cast(list[dict[str, Any]], s.get("words", []))
             aligned_segments.append({
-                "start": round(s["start"] + slice_start, 2),
-                "end": round(s["end"] + slice_start, 2),
-                "text": s["text"],
-                "words": [{"word": w["word"], "start": round(w["start"] + slice_start, 2), "end": round(w["end"] + slice_start, 2)} for w in s["words"]],
+                "start": round(float(s["start"]) + slice_start, 2),
+                "end": round(float(s["end"]) + slice_start, 2),
+                "text": str(s["text"]),
+                "words": [
+                    {
+                        "word": str(w["word"]),
+                        "start": round(float(w["start"]) + slice_start, 2),
+                        "end": round(float(w["end"]) + slice_start, 2),
+                    }
+                    for w in seg_words
+                ],
             })
 
         self.assertEqual(aligned_segments[0]["start"], 1948.0)
