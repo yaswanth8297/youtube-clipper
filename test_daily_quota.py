@@ -17,6 +17,7 @@ Covers all 13 required scenarios:
 """
 
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +33,13 @@ from daily_autopilot import (
 
 
 class TestDailyQuotaSystem(unittest.TestCase):
+
+    def setUp(self):
+        self._temp_dir_obj = tempfile.TemporaryDirectory()
+        self.tmpdir = self._temp_dir_obj.name
+
+    def tearDown(self):
+        self._temp_dir_obj.cleanup()
 
     def _make_candidate(
         self,
@@ -206,7 +214,7 @@ class TestDailyQuotaSystem(unittest.TestCase):
         mock_pipeline.side_effect = RuntimeError("yt-dlp format not available")
 
         with patch("daily_autopilot.record_processed_id") as mock_record:
-            res = run_daily_autopilot(publish=True)
+            res = run_daily_autopilot(publish=True, downloads_dir=self.tmpdir, output_dir=self.tmpdir)
             # Under single-source rule, failure must stop cleanly without fallback to second stream
             self.assertEqual(res["status"], "source_failed")
             self.assertEqual(res["source_video_id"], "fail_vid")
@@ -271,7 +279,7 @@ class TestDailyQuotaSystem(unittest.TestCase):
         }
 
         with patch("daily_autopilot.record_processed_id") as mock_record:
-            res = run_daily_autopilot(publish=True)
+            res = run_daily_autopilot(publish=True, downloads_dir=self.tmpdir, output_dir=self.tmpdir)
             self.assertEqual(res["status"], "no_shorts_published")
             self.assertEqual(res["source_video_id"], "zero_vid")
             mock_record.assert_not_called()

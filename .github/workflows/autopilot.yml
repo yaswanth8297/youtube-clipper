@@ -15,9 +15,6 @@ on:
         required: false
         default: true
         type: boolean
-  push:
-    branches:
-      - main
 
 concurrency:
   group: production-autopilot

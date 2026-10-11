@@ -28,6 +28,8 @@ GENERIC_INTEREST_PATTERNS = [
 TEST_THRESHOLD = 75.0
 PRODUCTION_THRESHOLD = 80.0
 MIN_STANDALONE_PRODUCTION = 7.0
+MIN_HOOK_FLOOR = 12.0
+MIN_PAYOFF_FLOOR = 12.0
 
 
 class QualityGate:
@@ -40,6 +42,8 @@ class QualityGate:
         min_duration: float = 14.0,
         max_duration: float = 60.0,
         min_title_accuracy: float = 8.0,
+        min_hook_score: float = MIN_HOOK_FLOOR,
+        min_payoff_score: float = MIN_PAYOFF_FLOOR,
     ):
         self.min_viral_score = min_viral_score
         self.production_threshold = production_threshold
@@ -48,6 +52,8 @@ class QualityGate:
         self.min_duration = min_duration
         self.max_duration = max_duration
         self.min_title_accuracy = min_title_accuracy
+        self.min_hook_score = min_hook_score
+        self.min_payoff_score = min_payoff_score
 
     def evaluate_clip(
         self,
@@ -59,10 +65,13 @@ class QualityGate:
         Production Quality Gates:
         1. Hard Standalone Comprehension Floor: standalone_score >= 7.0
            If standalone_score < 7.0, candidate is strictly REJECTED for production.
-        2. Two Quality Levels:
+        2. Hook Strength Floor: hook_score >= 12.0 / 20.
+        3. Payoff Strength Floor: payoff_score >= 12.0 / 20.
+        4. Rejection of opening filler and incoherent media transitions.
+        5. Two Quality Levels:
            - score < 75.0 -> REJECT
-           - 75.0 <= score < 80.0 -> REVIEW_ONLY (provided standalone >= 7.0)
-           - score >= 80.0 -> PRODUCTION_CANDIDATE (provided standalone >= 7.0)
+           - 75.0 <= score < 80.0 -> REVIEW_ONLY (provided standalone >= 7.0 and hook >= 12.0)
+           - score >= 80.0 -> PRODUCTION_CANDIDATE (provided standalone >= 7.0 and hook >= 12.0)
         """
         if approved_candidates is None:
             approved_candidates = []
@@ -93,7 +102,58 @@ class QualityGate:
                 f"{self.min_standalone_score:.1f}/10 (comprehension requirement)"
             )
 
-        # 3. Human Scroll-Stop Question Check
+        # 3. Hook Strength Floor (>= 12.0 / 20)
+        hook_val = candidate.get("hook_score")
+        if hook_val is None and isinstance(candidate.get("breakdown"), dict):
+            hook_val = candidate["breakdown"].get("hook_strength")
+        if hook_val is not None and float(hook_val) < self.min_hook_score:
+            reasons.append(
+                f"Hook strength {float(hook_val):.1f}/20 is below required floor {self.min_hook_score:.1f}/20"
+            )
+
+        # 4. Opening Filler Check
+        transcript_text = str(candidate.get("transcript_text", "")).strip()
+        first_words = [w for w in re.sub(r"[^\w\s]", "", transcript_text.lower()).split()][:6]
+        first_phrase = " ".join(first_words)
+        filler_starters = ["yeah", "um", "uh", "like", "okay", "ok", "alright", "so", "hello", "hi", "anyways", "alright yall"]
+        if any(first_phrase.startswith(f) for f in filler_starters) and (hook_val is not None and float(hook_val) < 12.0):
+            reasons.append(
+                f"Clip begins with conversational filler ('{first_phrase[:35]}...') without an immediate compelling hook"
+            )
+
+        # 4b. Stream Alert / Interruption Check
+        alert_interruption_cues = [
+            "wait jedism raid", "thank you for the raid", "thanks for the raid",
+            "welcome raiders", "donated", "superchat", "gifted a sub", "sub alert", "thank you so much for the raid"
+        ]
+        if candidate.get("is_alert_interrupted") or any(cue in first_phrase for cue in alert_interruption_cues):
+            reasons.append(
+                f"Clip opening is interrupted by stream alert/donation shoutout ('{first_phrase[:35]}...') rather than a genuine content hook"
+            )
+
+        # 5. Payoff Strength Floor (>= 12.0 / 20)
+        payoff_val = candidate.get("payoff_score")
+        if payoff_val is None and isinstance(candidate.get("breakdown"), dict):
+            payoff_val = candidate["breakdown"].get("payoff_strength")
+        if payoff_val is not None and float(payoff_val) < self.min_payoff_score:
+            reasons.append(
+                f"Payoff strength {float(payoff_val):.1f}/20 is below required floor {self.min_payoff_score:.1f}/20 (lacks clear narrative payoff)"
+            )
+
+        # 6. Incoherent Media Transition Check
+        has_incoherent = candidate.get("has_incoherent_transition")
+        if has_incoherent is None and isinstance(candidate.get("breakdown"), dict):
+            has_incoherent = candidate["breakdown"].get("has_incoherent_transition")
+        incoherent_cues = [
+            "next meme", "next video", "moving on to the next", "let's see another one",
+            "what else is in here", "open this other tab", "click this link"
+        ]
+        if has_incoherent or any(cue in transcript_text.lower() for cue in incoherent_cues):
+            reasons.append(
+                "Incoherent transition detected: clip jumps between unrelated media or topics without thematic continuity"
+            )
+
+        # 7. Human Scroll-Stop Question Check
         scroll_stop_worthy = candidate.get("scroll_stop_worthy")
         if scroll_stop_worthy is False:
             reasons.append("Failed human scroll-stop question ('Would an outsider watch all 25s?': NO)")
@@ -107,12 +167,12 @@ class QualityGate:
                     reasons.append(f"Rejected generic interest reason ('{specific_reason}'). Must describe specific event.")
                     break
 
-        # 4. Title Accuracy Score Check
+        # 8. Title Accuracy Score Check
         title_accuracy = float(candidate.get("title_accuracy_score", 8.0))
         if title_accuracy < self.min_title_accuracy:
             reasons.append(f"Title accuracy {title_accuracy:.1f}/10 is below required {self.min_title_accuracy:.1f}/10")
 
-        # 5. Duration Gate
+        # 9. Duration Gate
         start = float(candidate.get("refined_start", candidate.get("clip_start", 0.0)))
         end = float(candidate.get("refined_end", candidate.get("clip_end", start + 25.0)))
         dur = end - start
@@ -121,7 +181,7 @@ class QualityGate:
         elif dur > self.max_duration:
             reasons.append(f"Duration {dur:.1f}s exceeds maximum {self.max_duration:.1f}s")
 
-        # 6. Anti-Cannibalization
+        # 10. Anti-Cannibalization
         for approved in approved_candidates:
             app_start = float(approved.get("refined_start", approved.get("clip_start", 0.0)))
             gap = abs(start - app_start)

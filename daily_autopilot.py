@@ -447,6 +447,13 @@ def cleanup_storage(
     keep_output: bool = False,
 ) -> None:
     """Clears intermediate files from downloads/ and output/ to conserve runner storage."""
+    is_testing = (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or "unittest" in sys.modules
+        or os.environ.get("TESTING", "").lower() in ("1", "true", "yes")
+    )
+    if os.environ.get("KEEP_OUTPUT", "").lower() in ("1", "true", "yes") or is_testing:
+        keep_output = True
     print("\n[Storage Cleanup] Scrubbing temporary files to preserve disk space...")
     cleaned_bytes = 0
 
@@ -1140,6 +1147,7 @@ def run_daily_autopilot(
             print(f"[Autopilot] Zero qualifying Shorts uploaded for source '{src_id}'. Source will NOT be marked processed.")
     else:
         print(f"[Autopilot] Notice: Running in dry-run mode (publish=False). State file '{state_file}' will NOT be modified.")
+        keep_output = True
 
     cleanup_storage(downloads_dir=downloads_dir, output_dir=output_dir, keep_output=keep_output)
 

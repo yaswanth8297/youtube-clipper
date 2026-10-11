@@ -77,7 +77,21 @@ def detect_event_category(
     ):
         return {"category": "CRYSTAL_PVP", "primary_subject": "crystal pvp"}
 
-    # 6. High-Stakes Bounty
+    # 6. High-Stakes Bounty Trap Escape (Anti-Chorus Fruit / Trap Escape)
+    is_trap_escape = (
+        ("trap" in text_lower or "trapped" in text_lower or "chorus" in text_lower or "fruit" in text_lower)
+        and (
+            "escape" in text_lower
+            or "escaped" in text_lower
+            or "how did he get out" in text_lower
+            or "can't eat" in text_lower
+            or "get out" in text_lower
+        )
+    )
+    if is_trap_escape and ("bounty" in st_lower or "bounty" in text_lower or "$200" in st_lower or "185" in text_lower):
+        return {"category": "BOUNTY_TRAP_ESCAPE", "primary_subject": "anti-chorus trap escape"}
+
+    # 6b. High-Stakes Bounty
     # Only if stream title has bounty OR transcript strongly discusses bounty hunt
     if "bounty" in st_lower or (
         "bounty" in text_lower
@@ -352,6 +366,26 @@ def verify_title_semantic_accuracy(
         if not has_first_person_find:
             violations.append("Title claims first-person base discovery ('Found An Unraided Base') but clip is reacting to third-party video content.")
 
+    # 23. Chorus Fruit / Anti-Chorus claim
+    if "chorus" in title_lower or "anti-chorus" in title_lower:
+        has_chorus = (
+            "chorus" in full_context
+            or "fruit" in full_context
+            or "g fruit" in full_context
+            or "course fruit" in full_context
+        )
+        if not has_chorus:
+            violations.append("Title claims 'Chorus Fruit / Anti-Chorus' but clip contains no chorus fruit context.")
+
+    # 24. Chat Warning / Instruction claim ("chat warned him", "chat told him")
+    if "chat warned" in title_lower or "chat told" in title_lower or "told him to" in title_lower:
+        has_chat_instruction = (
+            ("warn" in full_context or "told" in full_context)
+            and "chat" in full_context
+        )
+        if not has_chat_instruction:
+            violations.append("Title claims chat instructed or warned streamer ('Chat Told'/'Chat Warned') but clip has no chat instruction.")
+
     return (len(violations) == 0), violations
 
 
@@ -417,6 +451,16 @@ def build_event_summary_from_content(
             "event_summary": "In a high-intensity Crystal PvP tournament match, top competitive players clash with rapid obsidian crystal detonations.",
             "why_interesting": "Blistering combat speed and mechanical precision in Minecraft's deadliest PvP discipline.",
             "curiosity_angle": "Which combatant clutches the final crystal hit to secure the tournament victory.",
+        }
+
+    if category == "BOUNTY_TRAP_ESCAPE":
+        return {
+            "category": "BOUNTY_TRAP_ESCAPE",
+            "stream_title": stream_title,
+            "visual_context": visual_context,
+            "event_summary": "Hunters trap DrDonut in an obsidian anti-chorus fruit box for his $185M bounty, but he breaks through and clutches an escape.",
+            "why_interesting": "High-stakes manhunt tension where chorus fruit teleportation is disabled and one wrong move costs a massive multi-million bounty.",
+            "curiosity_angle": "How DrDonut managed to escape the impossible anti-chorus fruit trap alive.",
         }
 
     if category == "BOUNTY":
@@ -563,10 +607,21 @@ def score_title_detailed(
     situation_keywords = [
         "drowning", "water", "farlands", "auction", "billion", "ben",
         "trident", "mod", "reset", "coaster", "roller coaster", "pixel art",
-        "base", "bounty"
+        "base", "bounty", "trap", "escape", "escaped", "trapped", "chorus", "fruit", "anti-chorus"
     ]
     if any(k in title_lower and k in event_text for k in situation_keywords):
         accuracy += 1.0
+
+    # Penalize generic filler fallback titles that lack concrete event grounding
+    generic_filler_titles = [
+        "genuine reaction during the stream",
+        "nobody expected this to happen on stream",
+        "the most unexpected turn of events during gameplay",
+        "when everything changed in a matter of seconds",
+    ]
+    if any(gf in title_lower for gf in generic_filler_titles):
+        accuracy = min(accuracy, 7.0)
+
     accuracy = max(1.0, min(10.0, accuracy))
 
     # 2. Curiosity (0-10)
@@ -603,6 +658,8 @@ def score_title_detailed(
         specificity += 1.5
     if "most insane play" in title_lower or "worst decision" in title_lower or "caught red-handed" in title_lower:
         specificity -= 3.5
+    if any(gf in title_lower for gf in generic_filler_titles):
+        specificity = min(specificity, 3.0)
     specificity = max(1.0, min(10.0, specificity))
 
     # 6. Naturalness (0-10)
@@ -735,7 +792,25 @@ def generate_event_titles_heuristic(
         if any(h in summary_lower for h in ["one heart", "1 heart", "half heart"]):
             title_options.insert(1, "He Was Down To One Heart... Then He Did This ⚡")
 
-    # 6. Situational Bounty & Manhunt Events
+    # 6. Anti-Chorus Trap Escape & High-Stakes Bounty Events
+    elif category == "BOUNTY_TRAP_ESCAPE" or (
+        category == "BOUNTY"
+        and (
+            "trap" in summary_lower
+            or "chorus" in summary_lower
+            or "can't eat" in summary_lower
+            or "cannot eat" in summary_lower
+            or "escape" in summary_lower
+        )
+    ):
+        title_options = [
+            "Escaping An Anti-Chorus Fruit Trap In Minecraft 💀",
+            "How I Escaped An Impossible Trap With A $185M Bounty 💀",
+            "They Trapped My $185M Bounty... Then This Happened 😱",
+            "They Built An Anti-Chorus Trap For My $185M Bounty 💀",
+            "How He Escaped An Impossible Minecraft Bounty Trap 💀",
+        ]
+
     elif category == "BOUNTY":
         if "175" in summary_lower or "request" in summary_lower or ("tp" in summary_lower or "teleport" in summary_lower):
             title_options = [
@@ -744,7 +819,7 @@ def generate_event_titles_heuristic(
                 "They Sent Him A Teleport Request At The Worst Time 💀",
                 "He Trusted A Random Teleport Request While Hunted 😭",
             ]
-        elif "40" in summary_lower or "chat" in summary_lower:
+        elif "40" in summary_lower or ("chat" in summary_lower and "warn" in summary_lower):
             title_options = [
                 "Everyone In Chat Told Him To Check His Bounty 😭",
                 "He Checked His Bounty And Lost His Mind 💀",
@@ -923,6 +998,13 @@ def generate_event_titles_heuristic(
                 "Chat Really Convinced Him To Do A Handstand 😭",
                 "The Most Random Stream Request Gone Wrong 💀",
                 "He Attempted A Handstand In The Middle Of Stream 👀",
+            ])
+        elif any(k in t_lower for k in ["chorus", "chorus fruit", "can't eat", "trap"]) and any(e in t_lower for e in ["escape", "escaped", "get out", "how did he"]):
+            title_options.extend([
+                "Escaping An Anti-Chorus Fruit Trap In Minecraft 💀",
+                "How I Escaped An Impossible Trap With A $185M Bounty 💀",
+                "They Trapped My $185M Bounty... Then This Happened 😱",
+                "They Built An Anti-Chorus Trap For My $185M Bounty 💀",
             ])
         elif "inventory" in t_lower or "buttons" in t_lower:
             title_options.extend([

@@ -14,6 +14,7 @@ Validates all 9 production readiness criteria:
 
 import os
 import unittest
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 from llm_curator import (
@@ -239,17 +240,18 @@ class TestProductionReadiness(unittest.TestCase):
             {"clip_start": -50.0, "clip_end": 20.0},   # negative start
         ]
 
-        mixed_pool = [good_cand1] + malformed_cands + [good_cand2]
+        mixed_pool: list[Any] = [good_cand1] + malformed_cands + [good_cand2]
+        typed_mixed_pool = cast(list[dict[str, Any]], mixed_pool)
 
         # 1. cluster_and_deduplicate_candidates isolates malformed items
         clustered = cluster_and_deduplicate_candidates(
-            raw_candidates=mixed_pool,
+            raw_candidates=typed_mixed_pool,
             duration=500.0,
         )
         self.assertEqual(len(clustered), 2)
 
         # 2. score_candidate_pool isolates malformed items
-        scored = score_candidate_pool(mixed_pool, transcript_segments=[])
+        scored = score_candidate_pool(typed_mixed_pool, transcript_segments=[])
         self.assertEqual(len(scored), 2)
 
         # 3. refine_top_k_candidates isolates malformed items
@@ -260,18 +262,18 @@ class TestProductionReadiness(unittest.TestCase):
             }
             with patch("candidate_discovery.optimize_clip_duration", return_value=(100.0, 125.0)):
                 with patch("candidate_discovery.generate_event_aware_titles", return_value=("Title", [], {})):
-                    refined = refine_top_k_candidates(mixed_pool, transcript_segments=[], top_k=10)
+                    refined = refine_top_k_candidates(typed_mixed_pool, transcript_segments=[], top_k=10)
                     self.assertEqual(len(refined), 2)
 
         # 4. select_daily_quota_candidates isolates malformed items
-        mixed_for_quota = [
+        mixed_for_quota: list[Any] = [
             self._make_candidate("v1", 100.0, 85.0),
             None,
             {"corrupt": 123},
             {"viral_score": "NaN"},
             self._make_candidate("v1", 300.0, 82.0),
         ]
-        selected, stats = select_daily_quota_candidates(mixed_for_quota)
+        selected, stats = select_daily_quota_candidates(cast(list[dict[str, Any]], mixed_for_quota))
         self.assertEqual(len(selected), 2)
 
     # =========================================================================

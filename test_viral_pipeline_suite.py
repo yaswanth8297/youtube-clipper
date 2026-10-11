@@ -930,6 +930,436 @@ class TestTranscriptAwareDiscoveryAndTitleIntegrity(unittest.TestCase):
         )
         self.assertEqual(len(approved), 0, "All 3 candidates must be rejected; zero approved clips allowed on insufficient evidence")
 
+    def test_dynamic_boundary_selection_finds_exact_onset(self):
+        """Verifies dynamic hook onset finds the true onset of a compelling question without arbitrary fixed offsets."""
+        from viral_detector import detect_dynamic_hook_onset
+
+        # Dialogue with 4s of conversational filler before the inciting question
+        words = [
+            {"word": "Yeah", "start": 100.0, "end": 100.4},
+            {"word": "um", "start": 100.5, "end": 100.8},
+            {"word": "okay", "start": 101.0, "end": 101.4},
+            {"word": "so", "start": 101.5, "end": 101.8},
+            {"word": "wait", "start": 102.0, "end": 102.3},
+            {"word": "Why", "start": 103.5, "end": 103.9},
+            {"word": "did", "start": 104.0, "end": 104.2},
+            {"word": "you", "start": 104.3, "end": 104.5},
+            {"word": "punch", "start": 104.6, "end": 104.9},
+            {"word": "me", "start": 105.0, "end": 105.2},
+            {"word": "we're", "start": 105.3, "end": 105.6},
+            {"word": "already", "start": 105.7, "end": 106.0},
+            {"word": "drowning", "start": 106.1, "end": 106.5},
+            {"word": "idiot", "start": 106.6, "end": 107.0},
+        ]
+        segments = [{"start": 100.0, "end": 107.0, "words": words}]
+
+        res = detect_dynamic_hook_onset(
+            candidate_window=(100.0, 125.0),
+            transcript_segments=segments,
+            audio_spikes=[106.5],
+        )
+        # Must snap to 103.5 ("Why did you punch me..."), not arbitrary 100.0 or fixed 106.5 - 6.0 = 100.5
+        self.assertEqual(res["onset_start"], 103.5, f"Expected dynamic onset at 103.5s, got {res['onset_start']}")
+        self.assertEqual(res["hook_type"], "QUESTION")
+        self.assertGreaterEqual(res["hook_score"], 14.0)
+
+    def test_reaction_stream_and_gameplay_classification(self):
+        """Verifies content classification correctly separates gameplay, Discord browsing, and third-party reaction."""
+        from visual_optimizer import classify_source_content
+
+        # 1. Gameplay content
+        gp_text = "I have half a heart left and he placed an obsidian crystal to trap the portal, clutch clutch clutch!"
+        res_gp = classify_source_content(video_path=None, transcript_text=gp_text, stream_title="SMP Bounty Hunt")
+        self.assertEqual(res_gp["content_type"], "ACTIVE_GAMEPLAY")
+        self.assertTrue(res_gp["is_gameplay"])
+        self.assertGreater(res_gp["priority_bonus"], 0.0)
+
+        # 2. Discord browsing
+        dc_text = "Let's check the #stream-memes discord channel... look at what they sent in mod mail."
+        res_dc = classify_source_content(video_path=None, transcript_text=dc_text, stream_title="Reviewing Memes")
+        self.assertEqual(res_dc["content_type"], "DISCORD_BROWSING")
+        self.assertTrue(res_dc["is_discord"])
+        self.assertLess(res_dc["priority_bonus"], 0.0)
+
+        # 3. Third-party reaction content
+        rx_text = "I saw this video of people finding unraided bases on the nether roof... we are watching this video."
+        res_rx = classify_source_content(video_path=None, transcript_text=rx_text, stream_title="Reacting to TikToks")
+        self.assertEqual(res_rx["content_type"], "THIRD_PARTY_REACTION")
+        self.assertTrue(res_rx["is_reaction"])
+        self.assertLess(res_rx["priority_bonus"], 0.0)
+
+    def test_false_hook_rejection_and_filler_start_gate(self):
+        """Verifies conversational rambling questions score Hook < 12.0 and fail QualityGate."""
+        from viral_detector import calculate_heuristic_viral_score
+        from quality_gate import QualityGate
+
+        # Streamer rambling throat-clearing question
+        rambling_text = "Can you hear me? Is my mic working? What should we do today on stream guys?"
+        res = calculate_heuristic_viral_score(rambling_text, duration=22.0)
+        self.assertLess(res["breakdown"]["hook_strength"], 12.0, "Conversational mic check must score Hook < 12.0")
+
+        qgate = QualityGate()
+        cand = {
+            "viral_score": 76.0,
+            "standalone_score": 8.0,
+            "hook_score": res["breakdown"]["hook_strength"],
+            "transcript_text": rambling_text,
+            "scroll_stop_worthy": res["scroll_stop_worthy"],
+            "specific_interest_reason": "Streamer asks chat if his mic is working properly",
+        }
+        gate_res = qgate.evaluate_clip(cand)
+        self.assertFalse(gate_res["is_valid"], "QualityGate must reject candidate with Hook < 12.0")
+        self.assertTrue(any("Hook strength" in r for r in gate_res["reasons"]))
+
+    def test_incoherent_transition_mid_clip_rejection(self):
+        """Verifies clips that jump between unrelated media/topics are penalized and rejected."""
+        from viral_detector import calculate_heuristic_viral_score
+        from quality_gate import QualityGate
+
+        jumping_text = "This meme is crazy... okay next meme, click this link to see another one from chat."
+        res = calculate_heuristic_viral_score(jumping_text, duration=25.0)
+        self.assertTrue(res["has_incoherent_transition"])
+        self.assertGreater(res["breakdown"]["context_penalty"], 0.0)
+
+        qgate = QualityGate()
+        cand = {
+            "viral_score": 75.0,
+            "standalone_score": 7.5,
+            "hook_score": 14.0,
+            "has_incoherent_transition": True,
+            "transcript_text": jumping_text,
+            "scroll_stop_worthy": True,
+            "specific_interest_reason": "Streamer reviews multiple memes jumping from one to the next",
+        }
+        gate_res = qgate.evaluate_clip(cand)
+        self.assertFalse(gate_res["is_valid"], "QualityGate must reject clips jumping between unrelated media")
+        self.assertTrue(any("Incoherent transition" in r for r in gate_res["reasons"]))
+
+    def test_insufficient_evidence_preserves_zero_approved_clips_safeguard(self):
+        """Verifies that QualityGate never lowers thresholds or fabricates clips when evidence is insufficient."""
+        from quality_gate import QualityGate
+
+        qgate = QualityGate(min_viral_score=75.0, min_standalone_score=7.0, min_hook_score=12.0)
+        subpar_candidates = [
+            {"viral_score": 72.0, "standalone_score": 8.0, "hook_score": 14.0, "title": "Subpar Score", "specific_interest_reason": "Valid reason"},
+            {"viral_score": 82.0, "standalone_score": 6.2, "hook_score": 15.0, "title": "Low Standalone", "specific_interest_reason": "Valid reason"},
+            {"viral_score": 78.0, "standalone_score": 8.5, "hook_score": 9.5, "title": "Weak Hook", "specific_interest_reason": "Valid reason"},
+        ]
+        approved, rejected = qgate.filter_and_rank_candidates(subpar_candidates, max_shorts=3)
+        self.assertEqual(len(approved), 0, "Must return exactly zero approved clips when all fail quality floors")
+        self.assertEqual(len(rejected), 3)
+
+    def test_upstream_source_classification_gameplay_vs_reaction(self):
+        """Verifies upstream source assessment correctly classifies gameplay vs reaction vs discord streams."""
+        from visual_optimizer import assess_source_stream_quality
+
+        gameplay_caps = [
+            {"text": "we are hunting the 200 million bounty player in minecraft nether", "start": i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ] + [
+            {"text": "place the obsidian crystal totem hearts offhand clutch pvp base raid", "start": 100.0 + i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ]
+        gp_res = assess_source_stream_quality(
+            metadata={"title": "Surviving a $200 MILLION Bounty", "description": "Minecraft bounty hunting gameplay"},
+            captions=gameplay_caps,
+        )
+        self.assertEqual(gp_res["stream_mode"], "ACTIVE_GAMEPLAY")
+        self.assertTrue(gp_res["is_eligible"])
+        self.assertGreaterEqual(gp_res["quality_score"], 80.0)
+
+        reaction_caps = [
+            {"text": "look at this tiktok video someone sent me this video we are watching this", "start": i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ] + [
+            {"text": "pause the video what is this video mr beast gaming 5minute noodle recipe", "start": 100.0 + i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ]
+        rx_res = assess_source_stream_quality(
+            metadata={"title": "Reacting to TikTok Memes", "description": "Reviewing videos"},
+            captions=reaction_caps,
+        )
+        self.assertEqual(rx_res["stream_mode"], "THIRD_PARTY_REACTION")
+        self.assertFalse(rx_res["is_eligible"])
+        self.assertLess(rx_res["quality_score"], 70.0)
+
+        discord_caps = [
+            {"text": "check the discord stream memes reading chat mod mail open discord tab", "start": i * 4.0, "duration": 3.8}
+            for i in range(30)
+        ]
+        dc_res = assess_source_stream_quality(
+            metadata={"title": "Reading Discord Memes", "description": "Desktop browsing"},
+            captions=discord_caps,
+        )
+        self.assertEqual(dc_res["stream_mode"], "DISCORD_BROWSER_BROWSING")
+        self.assertFalse(dc_res["is_eligible"])
+
+    def test_upstream_source_missing_captions(self):
+        """Verifies streams with missing or empty captions are flagged ineligible."""
+        from visual_optimizer import assess_source_stream_quality
+
+        res_none = assess_source_stream_quality(
+            metadata={"title": "Minecraft Stream With No Subs", "description": ""},
+            captions=None,
+        )
+        self.assertFalse(res_none["has_usable_captions"])
+        self.assertFalse(res_none["is_eligible"])
+        self.assertLessEqual(res_none["quality_score"], 60.0)
+        self.assertTrue(any("Insufficient usable captions" in r for r in res_none["rejection_reasons"]))
+
+        res_empty = assess_source_stream_quality(
+            metadata={"title": "Short Dialogue Stream", "description": ""},
+            captions=[{"text": "hi", "start": 1.0, "duration": 1.0}],
+        )
+        self.assertFalse(res_empty["has_usable_captions"])
+        self.assertFalse(res_empty["is_eligible"])
+
+    def test_upstream_source_misleading_keywords(self):
+        """Verifies streams claiming Minecraft in the title but containing only reaction chatter are flagged."""
+        from visual_optimizer import assess_source_stream_quality
+
+        reaction_dialogue = [
+            {"text": "look at this tiktok video he uploaded a video pause the video what is this video", "start": i * 4.0, "duration": 3.8}
+            for i in range(35)
+        ]
+        res = assess_source_stream_quality(
+            metadata={"title": "MINECRAFT LIFESTEAL SMP CLUTCH", "description": ""},
+            captions=reaction_dialogue,
+        )
+        self.assertTrue(res["misleading_keywords"])
+        self.assertFalse(res["is_eligible"])
+        self.assertNotEqual(res["stream_mode"], "ACTIVE_GAMEPLAY")
+        self.assertTrue(any("Title claims gameplay" in r for r in res["rejection_reasons"]))
+
+    def test_candidate_interrupted_opening_alert_detection(self):
+        """Verifies stream raid/donation alerts in opening are rejected from being treated as genuine hooks."""
+        from viral_detector import detect_dynamic_hook_onset
+        from quality_gate import QualityGate
+
+        alert_words = [
+            {"word": "Wait", "start": 10.0, "end": 10.3},
+            {"word": "Jedism", "start": 10.4, "end": 10.8},
+            {"word": "raid", "start": 10.9, "end": 11.2},
+            {"word": "Yo", "start": 11.3, "end": 11.5},
+            {"word": "thank", "start": 11.6, "end": 11.8},
+            {"word": "you", "start": 11.9, "end": 12.0},
+            {"word": "so", "start": 12.1, "end": 12.2},
+            {"word": "much", "start": 12.3, "end": 12.5},
+            {"word": "for", "start": 12.6, "end": 12.7},
+            {"word": "the", "start": 12.8, "end": 12.9},
+            {"word": "raid", "start": 13.0, "end": 13.3},
+            {"word": "bro", "start": 13.4, "end": 13.6},
+            {"word": "What", "start": 13.7, "end": 13.9},
+            {"word": "Are", "start": 14.0, "end": 14.2},
+            {"word": "you", "start": 14.3, "end": 14.4},
+            {"word": "serious", "start": 14.5, "end": 14.8},
+        ]
+        segs = [{"text": "Wait Jedism raid. Yo thank you so much for the raid bro. What? Are you serious?", "start": 10.0, "duration": 5.0, "words": alert_words}]
+        onset_res = detect_dynamic_hook_onset(
+            candidate_window=(10.0, 35.0),
+            transcript_segments=segs,
+        )
+        self.assertTrue(onset_res.get("is_alert_interrupted"))
+
+        qgate = QualityGate(min_viral_score=75.0, min_standalone_score=7.0, min_hook_score=12.0)
+        cand = {
+            "viral_score": 78.0,
+            "standalone_score": 8.0,
+            "hook_score": 9.0,
+            "clip_start": 10.0,
+            "clip_end": 35.0,
+            "transcript_text": "Wait Jedism raid! Thank you so much for the raid bro. What? Are you serious?",
+            "is_alert_interrupted": True,
+            "specific_interest_reason": "Streamer receives a raid during live gameplay",
+        }
+        res = qgate.evaluate_clip(cand)
+        self.assertFalse(res["is_valid"])
+        self.assertTrue(any("interrupted by stream alert/donation shoutout" in r for r in res["reasons"]))
+
+    def test_rank_eligible_sources_prioritization(self):
+        """Verifies rank_eligible_sources places eligible active gameplay streams at rank 1."""
+        from visual_optimizer import rank_eligible_sources
+
+        gameplay_caps = [
+            {"text": "minecraft nether bounty hunt pvp crystal hearts base totem clutch", "start": i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ]
+        reaction_caps = [
+            {"text": "look at this tiktok video pause the video what is this video mr beast", "start": i * 4.0, "duration": 3.8}
+            for i in range(25)
+        ]
+
+        sources = [
+            {"video_id": "vid_reaction", "title": "Reacting to TikToks", "description": ""},
+            {"video_id": "vid_no_subs", "title": "No Captions Stream", "description": ""},
+            {"video_id": "vid_gameplay", "title": "Surviving a $200 MILLION Bounty", "description": "Minecraft PVP"},
+        ]
+        caps_map = {
+            "vid_gameplay": gameplay_caps,
+            "vid_reaction": reaction_caps,
+            "vid_no_subs": [],
+        }
+
+        ranked = rank_eligible_sources(sources, captions_map=caps_map)
+        self.assertEqual(ranked[0]["video_id"], "vid_gameplay")
+        self.assertTrue(ranked[0]["is_eligible"])
+        self.assertFalse(ranked[1]["is_eligible"])
+        self.assertFalse(ranked[2]["is_eligible"])
+
+    def test_genuine_gameplay_trap_and_escape_hook(self):
+        """Verifies genuine panic, trap, and escape dialogue achieves >= 16.0 hook strength without filler penalty."""
+        trap_text = (
+            "Wait I can't eat! How? Why can't I eat?! Hit him out of the corner! "
+            "Wait how did he get out?! Yes stop don't let him! If I'm quiet they don't know where I am! "
+            "Oh my gosh yes! Bro that is insane bro! I knew how to escape that trap! Bounty is at 185 million!"
+        )
+        res = calculate_heuristic_viral_score(trap_text, duration=42.0)
+        breakdown = res["breakdown"]
+        self.assertGreaterEqual(breakdown["hook_strength"], 16.0, f"Expected >= 16.0 hook score, got {breakdown['hook_strength']}")
+        self.assertGreaterEqual(breakdown["payoff_strength"], 16.0)
+        self.assertGreaterEqual(breakdown["standalone_understanding"], 8.0)
+        self.assertGreaterEqual(res["viral_score"], 75.0)
+
+    def test_false_keyword_only_hook_rejected(self):
+        """Verifies casual conversational mention of gameplay keywords without stakes receives low hook score (< 12.0)."""
+        false_keyword_text = (
+            "In case y'all didn't know I saw a bunch of creators commenting about the bounty on Discord. "
+            "So what should we do today with the trap? Um alright let's just walk around."
+        )
+        res = calculate_heuristic_viral_score(false_keyword_text, duration=30.0)
+        breakdown = res["breakdown"]
+        self.assertLess(breakdown["hook_strength"], 12.0, f"Expected < 12.0 hook score for false keyword hook, got {breakdown['hook_strength']}")
+        self.assertFalse(res["scroll_stop_worthy"])
+
+    def test_dynamic_hook_onset_backward_snapping_to_inciting_clause(self):
+        """Verifies candidate boundary snapping recovers inciting incident onset up to 8s prior to action peak."""
+        from viral_detector import detect_dynamic_hook_onset
+
+        # Simulate segments where panic starts at 1644.0s but audio/retention peaked at 1650.0s
+        segs = [
+            {"start": 1640.0, "end": 1643.0, "text": "let's check out this base"},
+            {"start": 1643.5, "end": 1648.0, "text": "watch I'm going to eat a chorus fruit wait I can't eat why can't I eat"},
+            {"start": 1648.5, "end": 1653.0, "text": "hit him out of the corner wait how did he get out"},
+            {"start": 1653.5, "end": 1660.0, "text": "stop don't let him escape yes yes"},
+        ]
+        # Candidate raw window was centered around the 1650s yelling
+        onset_res = detect_dynamic_hook_onset(
+            candidate_window=(1650.0, 1680.0),
+            transcript_segments=segs,
+            audio_spikes=[1651.0],
+            max_search_forward=12.0,
+            max_search_backward=8.0,
+        )
+        # Should snap backward to the inciting clause around 1644s-1647s rather than starting at 1650s mid-chase
+        self.assertLess(onset_res["onset_start"], 1648.0)
+        self.assertGreaterEqual(onset_res["hook_score"], 14.0)
+
+    def test_exclamation_openers_preserve_inciting_words(self):
+        """Verifies detect_dynamic_hook_onset does not strip 'oh' when part of an authentic exclamation."""
+        from viral_detector import detect_dynamic_hook_onset
+
+        segs = [
+            {"start": 100.0, "end": 104.0, "text": "oh my god that was so close bro"},
+            {"start": 104.5, "end": 108.0, "text": "bro that is actually crazy"},
+        ]
+        onset = detect_dynamic_hook_onset(
+            candidate_window=(100.0, 125.0),
+            transcript_segments=segs,
+            max_search_backward=4.0,
+        )
+        self.assertEqual(onset["onset_start"], 100.0)
+        self.assertEqual(onset["hook_type"], "EXCLAMATION")
+
+    def test_trap_escape_grounded_title_rejects_generic_fallback(self):
+        """Verifies grounded title selection for trap escape and hard rejection of generic placeholders."""
+        from title_generator import generate_event_aware_titles, score_title_detailed, detect_event_category
+
+        transcript = (
+            "watch I'm going to eat a chorus fruit wait I can't eat how how how why can't I eat "
+            "hit him out of the corner wait how did he get out yes stop don't let him come on come on "
+            "if I'm quiet they don't know where I am oh my gosh yes the thing is I knew how to escape that trap "
+            "nobody's trapped me with it but I know how to escape it what's your bounty at right now 185 million"
+        )
+        stream_title = "Surviving a $200 MILLION Bounty"
+
+        cat = detect_event_category(stream_title, transcript)
+        self.assertEqual(cat["category"], "BOUNTY_TRAP_ESCAPE")
+
+        best_t, t_cands, ev_data = generate_event_aware_titles(
+            transcript_text=transcript,
+            stream_title=stream_title,
+        )
+        # Must select an event-specific title grounded in bounty/trap escape
+        self.assertNotIn("Genuine Reaction During The Stream", best_t)
+        self.assertTrue(any(k in best_t.lower() for k in ["trap", "bounty", "chorus", "escape"]))
+        self.assertGreaterEqual(len(best_t), 35)
+        self.assertLessEqual(len(best_t), 65)
+
+        # Generic filler must be rejected (< 8.0 accuracy)
+        generic_score = score_title_detailed(
+            title="DrDonut's Genuine Reaction During The Stream 💀",
+            event_summary_data=ev_data,
+            transcript_text=transcript,
+            stream_title=stream_title,
+        )
+        self.assertTrue(generic_score["is_rejected"])
+        self.assertLess(generic_score["accuracy"], 8.0)
+
+    def test_render_60fps_vertical_parameter(self):
+        """Verifies 60fps flag and vertical split defaults in video_formatter."""
+        import inspect
+        from video_formatter import format_vertical_video, render_and_validate_short_with_retry
+
+        sig1 = inspect.signature(format_vertical_video)
+        self.assertIn("fps", sig1.parameters)
+        self.assertEqual(sig1.parameters["fps"].default, 60)
+
+        sig2 = inspect.signature(render_and_validate_short_with_retry)
+        self.assertIn("fps", sig2.parameters)
+        self.assertEqual(sig2.parameters["fps"].default, 60)
+
+    def test_cleanup_storage_preserves_output_during_tests(self):
+        """Verifies cleanup_storage scrubs downloads but preserves output during tests."""
+        import tempfile, os
+        from daily_autopilot import cleanup_storage
+
+        with tempfile.TemporaryDirectory() as td:
+            dl_dir = os.path.join(td, "downloads")
+            out_dir = os.path.join(td, "output")
+            os.makedirs(dl_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            dl_file = os.path.join(dl_dir, "temp_stream.mp4")
+            out_file = os.path.join(out_dir, "rendered_short.mp4")
+            with open(dl_file, "w") as f:
+                f.write("test_download")
+            with open(out_file, "w") as f:
+                f.write("test_output")
+
+            cleanup_storage(downloads_dir=dl_dir, output_dir=out_dir, keep_output=False)
+
+            # Downloads must be scrubbed
+            self.assertFalse(os.path.exists(dl_file))
+            # Output must be preserved because running under test environment
+            self.assertTrue(os.path.exists(out_file))
+
+    def test_cleanup_storage_respects_keep_output_env(self):
+        """Verifies KEEP_OUTPUT=1 explicitly protects output directory."""
+        import tempfile, os
+        from unittest.mock import patch
+        from daily_autopilot import cleanup_storage
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "output")
+            os.makedirs(out_dir, exist_ok=True)
+            out_file = os.path.join(out_dir, "video.mp4")
+            with open(out_file, "w") as f:
+                f.write("video_data")
+
+            with patch.dict(os.environ, {"KEEP_OUTPUT": "1"}):
+                cleanup_storage(downloads_dir=os.path.join(td, "dl"), output_dir=out_dir, keep_output=False)
+            self.assertTrue(os.path.exists(out_file))
+
 
 if __name__ == "__main__":
     unittest.main()

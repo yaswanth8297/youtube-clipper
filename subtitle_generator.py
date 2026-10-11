@@ -57,6 +57,7 @@ def generate_ass_subtitles(
     margin_v: int = 460,
     alignment: Optional[int] = 2,
     font_size: int = 72,
+    initial_prompt: Optional[str] = "Minecraft, DrDonut, chorus fruit, obsidian, bounty, Nether, totem",
 ) -> str:
     """Transcribes audio from video and creates dynamic karaoke-style ASS subtitles.
 
@@ -78,11 +79,16 @@ def generate_ass_subtitles(
 
     print(f"Transcribing audio with faster-whisper ({model_size})...")
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    transcribe_kwargs = {
+        "word_timestamps": True,
+        "beam_size": 5,
+        "vad_filter": True,
+    }
+    if initial_prompt:
+        transcribe_kwargs["initial_prompt"] = initial_prompt
     segments, _ = model.transcribe(
         video_path,
-        word_timestamps=True,
-        beam_size=5,
-        vad_filter=True,
+        **transcribe_kwargs,
     )
 
     all_words = []

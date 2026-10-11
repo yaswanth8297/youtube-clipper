@@ -699,7 +699,7 @@ def snap_to_hook_onset(
     audio_spikes: Optional[List[float]] = None,
     hook_sentence: Optional[str] = None,
     max_forward_drift: float = 6.0,
-    max_backward_drift: float = 2.0,
+    max_backward_drift: float = 6.0,
 ) -> float:
     """Snaps target_start to the exact onset of the first high-value spoken sentence or exclamation."""
     search_min = max(0.0, target_start - max_backward_drift)
@@ -707,13 +707,32 @@ def snap_to_hook_onset(
 
     all_words: List[Dict[str, Any]] = []
     for seg in transcript_segments:
-        words = seg.get("words", [])
-        if words:
-            for w in words:
+        seg_words = seg.get("words", [])
+        needs_tokenization = not seg_words or any(len(str(w.get("word", "")).split()) > 1 for w in seg_words)
+        if needs_tokenization:
+            tokens = str(seg.get("text", "")).strip().split()
+            if not tokens:
+                continue
+            seg_s = float(seg.get("start", 0.0))
+            seg_e = float(seg.get("end", seg_s + 3.0))
+            seg_dur = max(seg_e - seg_s, 0.4)
+            for idx, tok in enumerate(tokens):
+                w_start = seg_s + (idx / len(tokens)) * seg_dur
+                w_end = seg_s + ((idx + 1) / len(tokens)) * seg_dur
+                w_clean = re.sub(r"[^\w']", "", tok).lower()
+                if w_clean:
+                    all_words.append({
+                        "word": w_clean,
+                        "raw": tok,
+                        "start": w_start,
+                        "end": w_end,
+                    })
+        else:
+            for w in seg_words:
                 w_start = float(w.get("start", 0.0))
                 w_end = float(w.get("end", 0.0))
                 w_raw = str(w.get("word", "")).strip()
-                w_clean = re.sub(r"[^\w]", "", w_raw).lower()
+                w_clean = re.sub(r"[^\w']", "", w_raw).lower()
                 if w_clean:
                     all_words.append({
                         "word": w_clean,
@@ -740,6 +759,21 @@ def snap_to_hook_onset(
                 if search_min <= w["start"] <= search_max:
                     if w["word"] == target_first_token:
                         return round(w["start"], 2)
+
+    # Dynamic Hook Onset Detection: Find actual onset of compelling question, exclamation, or reaction
+    try:
+        from viral_detector import detect_dynamic_hook_onset
+        dyn_onset = detect_dynamic_hook_onset(
+            candidate_window=(target_start, target_start + 30.0),
+            transcript_segments=transcript_segments,
+            audio_spikes=audio_spikes,
+            max_search_forward=max_forward_drift,
+            max_search_backward=max_backward_drift,
+        )
+        if dyn_onset.get("onset_start") is not None and dyn_onset.get("hook_score", 0.0) >= 12.0:
+            return round(dyn_onset["onset_start"], 2)
+    except Exception:
+        pass
 
     # Scan candidate words from target_start forward
     candidate_words: List[Dict[str, Any]] = []
@@ -943,8 +977,10 @@ def score_candidate_locally(
     v_score = heur["viral_score"]
 
     from title_generator import generate_event_aware_titles
+    source_title = cand.get("source_title", "") or cand.get("stream_title", "")
     best_t, t_cands, ev_data = generate_event_aware_titles(
         transcript_text=refined_text,
+        stream_title=source_title,
         visual_context=cand.get("reason", ""),
         used_titles=used_titles,
     )
@@ -960,11 +996,40 @@ def score_candidate_locally(
 
     title = re.sub(r"#\w+", "", best_t).strip()
     standalone_val = heur.get("breakdown", {}).get("standalone_understanding", 8.0)
+    hook_val = heur.get("breakdown", {}).get("hook_strength", 9.0)
+    payoff_val = heur.get("breakdown", {}).get("payoff_strength", 9.0)
+    has_incoherent = heur.get("has_incoherent_transition", False)
+
+    from visual_optimizer import classify_source_content
+    sc_info = classify_source_content(
+        video_path=cand.get("video_path"),
+        transcript_text=refined_text,
+        stream_title=cand.get("source_title", ""),
+    )
+
+    clean_spoken = re.sub(r"\[\d+:\d+(?:\.\d+)?\s*->\s*\d+:\d+(?:\.\d+)?\]", "", refined_text).strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_spoken) if s.strip()]
+    opening_hook_transcript = sentences[0] if sentences else (clean_spoken[:80] + ("..." if len(clean_spoken) > 80 else ""))
+    payoff_desc = (
+        f"Payoff strength {payoff_val:.1f}/20: {ev_data.get('event_summary') or 'Narrative resolution achieved'}"
+    )
+
+    dyn_hook = opening_eval.get("dynamic_hook", {})
+    is_alert_interrupted = dyn_hook.get("is_alert_interrupted", False)
 
     cand_data = dict(cand)
     cand_data.update({
         "viral_score": round(v_score, 1),
         "standalone_score": round(standalone_val, 1),
+        "hook_score": round(hook_val, 1),
+        "payoff_score": round(payoff_val, 1),
+        "is_alert_interrupted": is_alert_interrupted,
+        "has_incoherent_transition": has_incoherent,
+        "content_classification": sc_info,
+        "source_content_type": sc_info.get("content_type", "ACTIVE_GAMEPLAY"),
+        "opening_hook_transcript": opening_hook_transcript,
+        "payoff_description": payoff_desc,
+        "transcript_text": refined_text,
         "breakdown": heur.get("breakdown", {}),
         "refined_start": final_start,
         "refined_end": final_end,
@@ -1002,7 +1067,6 @@ def score_candidate_locally(
     })
 
     bdown = heur.get("breakdown", {})
-    clean_spoken = re.sub(r"\[\d+:\d+(?:\.\d+)?\s*->\s*\d+:\d+(?:\.\d+)?\]", "", refined_text).strip()
     words_count = len(clean_spoken.split())
     ctx_pen = bdown.get("context_penalty", 0.0)
     ctx_pen_reason = bdown.get("context_penalty_reason", "none")
@@ -1018,6 +1082,7 @@ def score_candidate_locally(
         f"({final_end - final_start:4.1f}s, {words_count} words):\n"
         f"    * Viral Score      : {v_score:4.1f}/100 [Base: {bdown.get('base_viral_score', 0):.1f}, Adaptive: {bdown.get('adaptive_adjustment', 0):+.1f}]\n"
         f"    * Standalone       : {standalone_val:3.1f}/10 ({bdown.get('standalone_reason', 'N/A')})\n"
+        f"    * Content Mode     : {sc_info.get('content_type', 'ACTIVE_GAMEPLAY')} ({sc_info.get('reason', '')})\n"
         f"    * Core Components  : Hook={bdown.get('hook_strength', 0):.1f}/20 | Payoff={bdown.get('payoff_strength', 0):.1f}/20 | "
         f"Emotion={bdown.get('emotional_intensity', 0):.1f}/15 | Curiosity={bdown.get('curiosity', 0):.1f}/15\n"
         f"    * Retention Factors: Visual={bdown.get('visual_interest', 0):.1f}/10 | Replay={bdown.get('replay_potential', 0):.1f}/5 | "
@@ -1025,6 +1090,7 @@ def score_candidate_locally(
         f"    * Penalties Applied: {pen_str}\n"
         f"    * Scroll-Stop Gate : {'PASS' if heur.get('scroll_stop_worthy') else 'FAIL (requires score >= 75.0 and hook >= 12.0)'}\n"
         f"    * Title Selected   : '{title}'\n"
+        f"    * Opening Hook     : \"{opening_hook_transcript}\"\n"
         f"    * Spoken Excerpt   : \"{snippet}\""
     )
 
@@ -1350,4 +1416,96 @@ def evaluate_and_refine_candidates(
         print(f"  #{rank} | Score: {s_val:4.1f}/100 | [{s_t:6.1f}s -> {e_t:6.1f}s] ({dur:4.1f}s) | '{w.get('title')}'")
     print("=" * 80 + "\n")
 
-    return approved_winners
+    return approved_winners
+
+
+def generate_local_preview_clips(
+    candidates: List[Dict[str, Any]],
+    source_url: str = "",
+    video_path: Optional[str] = None,
+    output_dir: str = "test_output/previews",
+    max_previews: int = 3,
+) -> List[Dict[str, Any]]:
+    """Generates local preview clips and structured audit reports for shortlisted candidates."""
+    os.makedirs(output_dir, exist_ok=True)
+    results = []
+
+    from title_generator import verify_title_semantic_accuracy
+    from ingestion import find_ffmpeg_dir
+    import subprocess
+
+    ffmpeg_dir = find_ffmpeg_dir()
+    ffmpeg_bin = os.path.join(ffmpeg_dir, "ffmpeg.exe") if ffmpeg_dir else "ffmpeg"
+
+    shortlisted = candidates[:max_previews]
+    print(f"\n[Preview Generator] Evaluating and generating local previews for {len(shortlisted)} candidate(s)...")
+
+    for idx, cand in enumerate(shortlisted, start=1):
+        cs = float(cand.get("refined_start", cand.get("clip_start", 0.0)))
+        ce = float(cand.get("refined_end", cand.get("clip_end", cs + 25.0)))
+        dur = round(ce - cs, 2)
+        title = cand.get("title") or cand.get("best_title", f"Candidate {idx}")
+        t_text = cand.get("transcript_text", "")
+
+        # Title Evidence Semantic Verification
+        title_valid, title_violations = verify_title_semantic_accuracy(
+            title=title,
+            transcript_text=t_text,
+            visual_context=cand.get("reason", ""),
+        )
+
+        # Local Preview Clip Generation
+        preview_path = cand.get("preview_video_path") or os.path.join(output_dir, f"candidate_{idx:02d}_preview.mp4")
+        has_video_file = bool(preview_path and os.path.exists(preview_path))
+
+        if not has_video_file and video_path and os.path.exists(video_path):
+            try:
+                cmd = [
+                    ffmpeg_bin, "-y",
+                    "-ss", str(cs),
+                    "-i", video_path,
+                    "-t", str(dur),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                    "-c:a", "aac", "-b:a", "128k",
+                    preview_path,
+                ]
+                proc = subprocess.run(cmd, capture_output=True, timeout=40)
+                if proc.returncode == 0 and os.path.exists(preview_path):
+                    has_video_file = True
+            except Exception as ex:
+                print(f"  [Preview #{idx}] Local ffmpeg slice notice: {ex}")
+
+        rep = {
+            "candidate_id": cand.get("candidate_id", idx),
+            "clip_start": cs,
+            "clip_end": ce,
+            "duration": dur,
+            "title": title,
+            "opening_hook_transcript": cand.get("opening_hook_transcript", ""),
+            "payoff_description": cand.get("payoff_description", ""),
+            "content_type": cand.get("source_content_type", "ACTIVE_GAMEPLAY"),
+            "viral_score": float(cand.get("viral_score", 0.0)),
+            "standalone_score": float(cand.get("standalone_score", 0.0)),
+            "hook_score": float(cand.get("hook_score", cand.get("breakdown", {}).get("hook_strength", 0.0))),
+            "payoff_score": float(cand.get("payoff_score", cand.get("breakdown", {}).get("payoff_strength", 0.0))),
+            "title_evidence_valid": title_valid,
+            "title_violations": title_violations,
+            "preview_video_path": preview_path if has_video_file else None,
+            "candidate_data": cand,
+        }
+        results.append(rep)
+
+        print(
+            f"\n  === CANDIDATE #{idx} PREVIEW AUDIT ===\n"
+            f"    * Timestamps       : {cs:6.1f}s -> {ce:6.1f}s (Duration: {dur:.1f}s)\n"
+            f"    * Opening Hook     : \"{rep['opening_hook_transcript']}\"\n"
+            f"    * Payoff           : {rep['payoff_description']}\n"
+            f"    * Content Class    : {rep['content_type']}\n"
+            f"    * Score Breakdown  : Viral={rep['viral_score']:.1f}/100 | Standalone={rep['standalone_score']:.1f}/10 | "
+            f"Hook={rep['hook_score']:.1f}/20 | Payoff={rep['payoff_score']:.1f}/20\n"
+            f"    * Title Selected   : '{title}'\n"
+            f"    * Title Evidence   : {'VERIFIED' if title_valid else 'VIOLATION: ' + '; '.join(title_violations)}\n"
+            f"    * Preview Footage  : {preview_path if has_video_file else 'N/A'}"
+        )
+
+    return results

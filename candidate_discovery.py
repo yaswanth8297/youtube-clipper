@@ -29,9 +29,13 @@ import numpy as np
 from audio_detector import _find_ffmpeg, _stream_rms, detect_audio_peaks
 from ingestion import YouTubeIngestion
 from title_generator import generate_event_aware_titles, score_title_detailed
+from visual_optimizer import assess_source_stream_quality, rank_eligible_sources
 from viral_detector import (
     HIGH_HOOK_TRIGGERS,
     PAYOFF_TRIGGERS,
+    QUESTION_HOOK_PATTERNS,
+    EXCLAMATION_HOOK_PATTERNS,
+    GAMEPLAY_EVENT_HOOK_PATTERNS,
     calculate_heuristic_viral_score,
     evaluate_opening_candidates,
     optimize_clip_duration,
@@ -408,8 +412,19 @@ def detect_audio_spike_signals(
             if t < min_start_time or t > duration - 10.0:
                 continue
 
-            c_start = max(min_start_time, t - 6.0)
-            c_end = min(duration, t + 22.0)
+            # Dynamic audio onset detection: scan backward in RMS envelope for true energy rise
+            max_back_frames = int(6.0 * sample_rate / hop_length)
+            onset_idx = idx
+            floor_rms = avg_rms * 1.15
+            for b in range(1, min(idx, max_back_frames)):
+                cur_i = idx - b
+                if rms[cur_i] <= floor_rms or (cur_i > 0 and rms[cur_i] <= rms[cur_i - 1] and rms[cur_i] <= rms[cur_i + 1]):
+                    onset_idx = cur_i
+                    break
+
+            t_onset = float(onset_idx * hop_length / sample_rate)
+            c_start = max(min_start_time, round(t_onset - 0.4, 2))
+            c_end = min(duration, round(t + 22.0, 2))
             ratio = float(rms[idx] / avg_rms)
 
             candidates.append({
@@ -418,7 +433,8 @@ def detect_audio_spike_signals(
                 "clip_end": round(c_end, 2),
                 "strength": round(ratio, 2),
                 "audio_peak_time": round(t, 2),
-                "reason": f"Audio volume spike ({ratio:.1f}x baseline at {t:.1f}s)",
+                "dynamic_onset_time": round(t_onset, 2),
+                "reason": f"Audio volume spike ({ratio:.1f}x baseline at {t:.1f}s, dynamic onset at {t_onset:.1f}s)",
             })
 
     return candidates
@@ -442,7 +458,10 @@ def detect_transcript_signals(
         return []
 
     # Pre-compile patterns
-    hook_patterns = [re.compile(p, re.IGNORECASE) for p in HIGH_HOOK_TRIGGERS]
+    hook_patterns = [
+        re.compile(p, re.IGNORECASE)
+        for p in (HIGH_HOOK_TRIGGERS + QUESTION_HOOK_PATTERNS + EXCLAMATION_HOOK_PATTERNS + GAMEPLAY_EVENT_HOOK_PATTERNS)
+    ]
     payoff_patterns = [re.compile(p, re.IGNORECASE) for p in PAYOFF_TRIGGERS]
 
     drama_terms = re.compile(
@@ -946,6 +965,22 @@ def calculate_candidate_pre_score(
                 score -= 10.0
             else:
                 score -= 4.0
+
+        # 8g. Source-Content Classification Prioritization (favor active gameplay, deprioritize 3rd party reaction / discord)
+        try:
+            from visual_optimizer import classify_source_content
+            sc_info = classify_source_content(video_path=None, transcript_text=transcript_text, stream_title="")
+            score += float(sc_info.get("priority_bonus", 0.0))
+        except Exception:
+            pass
+
+        # 8h. Incoherent Media / Topic Transition Penalty
+        try:
+            from viral_detector import INCOHERENT_TRANSITION_PATTERNS
+            if any(re.search(pat, text_lower) for pat in INCOHERENT_TRANSITION_PATTERNS):
+                score -= 15.0
+        except Exception:
+            pass
 
     return round(score, 2)
 

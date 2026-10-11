@@ -646,3 +646,310 @@ def validate_gameplay_visuals(
         "reason_description": reason_desc,
         "sample_count": total_samples,
     }
+
+
+def classify_source_content(
+    video_path: Optional[str] = None,
+    transcript_text: str = "",
+    stream_title: str = "",
+    sample_count: int = 16,
+) -> Dict[str, Any]:
+    """Classifies source content into 3 core modes:
+      - ACTIVE_GAMEPLAY: Live gameplay, combat, survival, building, in-game actions
+      - DISCORD_BROWSING: Reading Discord chats, server memes, web browsers, desktop UI
+      - THIRD_PARTY_REACTION: Reacting to external videos, TikToks, YouTube clips, media player
+
+    Returns classification details used to prioritize coherent, original, self-contained moments.
+    """
+    t_lower = transcript_text.lower()
+    st_lower = stream_title.lower()
+    combined_text = f"{st_lower} {t_lower}"
+
+    # Visual indicators (if video file is present)
+    visual_info: Dict[str, Any] = {}
+    if video_path and os.path.exists(video_path):
+        try:
+            visual_info = validate_gameplay_visuals(video_path, sample_count=sample_count)
+        except Exception:
+            visual_info = {}
+
+    gameplay_pct = visual_info.get("gameplay_pct", 0.0)
+    discord_pct = visual_info.get("discord_pct", 0.0)
+    desktop_pct = visual_info.get("desktop_pct", 0.0)
+
+    # Transcript / Semantic Indicators
+    rx_reaction = re.compile(
+        r"\b(saw this video|watching this video|look at this video|watch this video|tiktok|tik tok|"
+        r"in this clip|pausing the video|someone sent me this video|he uploaded a video|"
+        r"reaction to this|reacting to|we are watching this|what is this video)\b"
+    )
+    rx_discord = re.compile(
+        r"\b(discord|#stream-memes|#memes|mod mail|reading chat|check chat|open discord|"
+        r"in the discord|browser|reddit|tweet|twitter|claude mod on discord)\b"
+    )
+    rx_gameplay = re.compile(
+        r"\b(drowning|oxygen|punch|hit|bounty|trap|trapped|escape|hunting|pvp|crystal|hearts|"
+        r"totem|toteming|offhand|raid|unraided base|obsidian|clutch|mining|trident|farlands|"
+        r"auction|world border|ender dragon|wither|mace|nether roof|smp)\b"
+    )
+
+    has_rx_reaction = bool(rx_reaction.search(combined_text))
+    has_rx_discord = bool(rx_discord.search(combined_text))
+    has_rx_gameplay = bool(rx_gameplay.search(combined_text))
+
+    # Multi-Modal Decision Synthesis
+    if has_rx_reaction or (desktop_pct >= 0.25 and ("video" in t_lower or "watch" in t_lower)):
+        content_type = "THIRD_PARTY_REACTION"
+        priority_weight = 0.6
+        priority_bonus = -12.0
+        is_gameplay = False
+        is_discord = False
+        is_reaction = True
+        reason = "Streamer reacting to external third-party video content (deprioritized vs. original gameplay)"
+    elif has_rx_discord or discord_pct >= 0.20:
+        content_type = "DISCORD_BROWSING"
+        priority_weight = 0.7
+        priority_bonus = -8.0
+        is_gameplay = False
+        is_discord = True
+        is_reaction = False
+        reason = "Streamer reading Discord server channels or browsing desktop memes (deprioritized vs. original gameplay)"
+    elif has_rx_gameplay or gameplay_pct >= 0.50:
+        content_type = "ACTIVE_GAMEPLAY"
+        priority_weight = 1.2
+        priority_bonus = 5.0
+        is_gameplay = True
+        is_discord = False
+        is_reaction = False
+        reason = "Active, original Minecraft gameplay content (prioritized for coherent self-contained moments)"
+    else:
+        # Fallback based on visual dominance if available
+        if discord_pct > 0.15:
+            content_type = "DISCORD_BROWSING"
+            priority_weight = 0.7
+            priority_bonus = -8.0
+            is_gameplay = False
+            is_discord = True
+            is_reaction = False
+            reason = "Dominant Discord/desktop screen elements detected"
+        else:
+            content_type = "ACTIVE_GAMEPLAY"
+            priority_weight = 1.0
+            priority_bonus = 0.0
+            is_gameplay = True
+            is_discord = False
+            is_reaction = False
+            reason = "General stream gameplay content"
+
+    return {
+        "content_type": content_type,
+        "is_gameplay": is_gameplay,
+        "is_discord": is_discord,
+        "is_reaction": is_reaction,
+        "priority_weight": priority_weight,
+        "priority_bonus": priority_bonus,
+        "gameplay_pct": gameplay_pct,
+        "discord_pct": discord_pct,
+        "desktop_pct": desktop_pct,
+        "reason": reason,
+    }
+
+
+def assess_source_stream_quality(
+    metadata: Dict[str, Any],
+    captions: Optional[List[Dict[str, Any]]] = None,
+    visual_samples: Optional[List[str]] = None,
+    video_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lightweight upstream source-quality assessment to prefer genuine active Minecraft gameplay
+    over Discord/browser browsing, memes, and third-party reaction content.
+
+    Evaluates:
+      1. Usable caption evidence (presence, segment count, dialogue coherence).
+      2. Whole-stream semantic vocabulary ratios (Minecraft gameplay vs reaction vs Discord vs alerts).
+      3. Misleading keyword detection (e.g. title mentions Minecraft but speech is reaction/meme).
+      4. Representative visual samples (if provided or video exists).
+      5. Stream interruption frequency (raids, donations, sub notifications).
+
+    Returns structured evaluation with quality_score, stream_mode, is_eligible, and rejection_reasons.
+    """
+    raw_title = str(metadata.get("title", "")).strip()
+    clean_title = "".join(c for c in raw_title if c.isprintable()).strip()
+    t_lower = clean_title.lower()
+    desc_lower = str(metadata.get("description", "")).lower()
+
+    # 1. Caption Usability Check
+    has_usable_captions = False
+    caption_segments_count = len(captions) if captions else 0
+    caption_words_count = 0
+    all_transcript = ""
+
+    if captions and isinstance(captions, list):
+        full_text_parts = [str(c.get("text", "")).strip() for c in captions if c.get("text")]
+        all_transcript = " ".join(full_text_parts).lower()
+        caption_words = all_transcript.split()
+        caption_words_count = len(caption_words)
+        if caption_segments_count >= 15 and caption_words_count >= 100:
+            has_usable_captions = True
+
+    # 2. Semantic Vocabulary Frequency across Whole Stream
+    rx_gameplay = re.compile(
+        r"\b(minecraft|bounty|lifesteal|base|raid|unraided|trap|trapped|hunting|pvp|crystal|hearts|"
+        r"totem|toteming|offhand|drown|oxygen|mining|diamond|nether|portal|ender dragon|wither|"
+        r"mace|obsidian|bedrock|crafting|sword|armor|elytra|respawn|clutch|smp|auction|server)\b"
+    )
+    rx_reaction = re.compile(
+        r"\b(video|videos|clip|clips|meme|memes|tiktok|tiktoks|reddit|reaction|react|reacting|"
+        r"watching|watch\s+this|look\s+at\s+this|someone\s+sent|youtube|mr\s+beast|5minute noodle|pause\s+the\s+video)\b"
+    )
+    rx_discord = re.compile(
+        r"\b(discord|stream\s+memes|mod\s+mail|reading\s+chat|check\s+chat|open\s+discord|in\s+the\s+discord|"
+        r"browser|tweet|twitter|tabbing\s+out|close\s+this\s+tab|open\s+this\s+tab|desktop)\b"
+    )
+    rx_alerts = re.compile(
+        r"\b(raid|raiding|raiders|jedism\s+raid|donated|donation|superchat|bits|gifted|sub\s+alert|"
+        r"subscribed|prime\s+sub|thanks\s+for\s+the\s+raid|welcome\s+raiders)\b"
+    )
+
+    combined_text = f"{t_lower} {desc_lower} {all_transcript}"
+    gameplay_count = len(rx_gameplay.findall(combined_text))
+    reaction_count = len(rx_reaction.findall(combined_text))
+    discord_count = len(rx_discord.findall(combined_text))
+    alert_count = len(rx_alerts.findall(combined_text))
+
+    activity_total = max(1, gameplay_count + reaction_count + discord_count)
+    gameplay_ratio = gameplay_count / activity_total
+    reaction_ratio = reaction_count / activity_total
+    discord_ratio = discord_count / activity_total
+
+    # 3. Misleading Keyword & Title Analysis
+    explicit_reaction_title = any(
+        kw in t_lower for kw in [
+            "reacting", "reaction", "reviewing", "discord clips", "tiktok", "tik tok",
+            "reddit", "watching", "try not to laugh"
+        ]
+    )
+    title_claims_gameplay = any(kw in t_lower for kw in ["minecraft", "smp", "lifesteal", "bounty", "pvp", "surviving", "beating"])
+
+    misleading_keywords = False
+    misleading_reason = "none"
+    if title_claims_gameplay and has_usable_captions:
+        if gameplay_ratio < 0.25 and (reaction_count + discord_count) >= 3 * max(1, gameplay_count):
+            misleading_keywords = True
+            misleading_reason = (
+                f"Title claims gameplay ('{clean_title}'), but stream dialogue is heavily dominated by "
+                f"reactions/browsing (gameplay_ratio: {gameplay_ratio:.2f}, reaction/discord count: {reaction_count + discord_count})"
+            )
+
+    # 4. Visual Verification (if video or samples available)
+    visual_info: Dict[str, Any] = {}
+    if video_path and os.path.exists(video_path):
+        try:
+            visual_info = validate_gameplay_visuals(video_path, sample_count=12)
+        except Exception:
+            visual_info = {}
+
+    gameplay_pct = visual_info.get("gameplay_pct", 0.0)
+    discord_pct = visual_info.get("discord_pct", 0.0)
+    desktop_pct = visual_info.get("desktop_pct", 0.0)
+
+    # 5. Stream Content Mode Classification
+    rejection_reasons = []
+
+    if (discord_count > reaction_count and (discord_ratio >= 0.35 or (has_usable_captions and discord_count > gameplay_count))) or discord_pct >= 0.25:
+        stream_mode = "DISCORD_BROWSER_BROWSING"
+        rejection_reasons.append("Stream primarily consists of Discord meme reviews or desktop browser navigation")
+    elif explicit_reaction_title or reaction_ratio >= 0.40 or (has_usable_captions and reaction_count > gameplay_count) or (desktop_pct >= 0.35 and reaction_count >= 2):
+        stream_mode = "THIRD_PARTY_REACTION"
+        rejection_reasons.append("Stream primarily contains third-party reaction content (deprioritized vs. original gameplay)")
+    elif gameplay_ratio >= 0.45 or gameplay_pct >= 0.40:
+        stream_mode = "ACTIVE_GAMEPLAY"
+    else:
+        stream_mode = "MIXED_OR_INCOHERENT"
+        rejection_reasons.append(f"Stream lacks evidence of dominant active Minecraft gameplay (gameplay_ratio: {gameplay_ratio:.2f})")
+
+    if not has_usable_captions:
+        rejection_reasons.append(f"Insufficient usable captions for automated quotation and dynamic hook boundary detection (segments: {caption_segments_count}, words: {caption_words_count})")
+
+    if len(clean_title) < 3:
+        rejection_reasons.append("Stream title is blank or uninformative (raw broadcast dump without identifiable topic)")
+
+    if misleading_keywords:
+        rejection_reasons.append(misleading_reason)
+
+    if alert_count >= 15:
+        rejection_reasons.append(f"High stream notification/alert interruption frequency ({alert_count} alert triggers in transcript)")
+
+    # 6. Stream Quality Score Calculation (0 - 100)
+    if stream_mode == "ACTIVE_GAMEPLAY":
+        score = 82.0
+        if has_usable_captions:
+            if gameplay_ratio >= 0.70:
+                score += 8.0
+            if caption_segments_count >= 150:
+                score += 5.0
+    elif stream_mode == "MIXED_OR_INCOHERENT":
+        score = 60.0
+    elif stream_mode == "DISCORD_BROWSER_BROWSING":
+        score = 45.0
+    else:  # THIRD_PARTY_REACTION
+        score = 40.0
+
+    if not has_usable_captions:
+        score -= 25.0
+    if len(clean_title) < 3:
+        score -= 20.0
+    if misleading_keywords:
+        score -= 20.0
+    if alert_count >= 15:
+        score -= 10.0
+
+    quality_score = max(5.0, min(100.0, round(score, 1)))
+    is_eligible = bool(
+        quality_score >= 70.0
+        and has_usable_captions
+        and stream_mode == "ACTIVE_GAMEPLAY"
+        and not misleading_keywords
+        and len(clean_title) >= 3
+    )
+
+    return {
+        "quality_score": quality_score,
+        "stream_mode": stream_mode,
+        "is_eligible": is_eligible,
+        "has_usable_captions": has_usable_captions,
+        "gameplay_ratio": round(gameplay_ratio, 2),
+        "gameplay_count": gameplay_count,
+        "reaction_count": reaction_count,
+        "discord_count": discord_count,
+        "alert_count": alert_count,
+        "misleading_keywords": misleading_keywords,
+        "caption_segments_count": caption_segments_count,
+        "caption_words_count": caption_words_count,
+        "rejection_reasons": rejection_reasons,
+        "title": clean_title,
+    }
+
+
+def rank_eligible_sources(
+    sources: List[Dict[str, Any]],
+    captions_map: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Evaluates and ranks candidate streams by upstream source quality.
+
+    Returns sources sorted with eligible active gameplay streams first, descending by quality score.
+    """
+    captions_map = captions_map or {}
+    scored_sources = []
+    for s in sources:
+        vid_id = s.get("video_id") or ""
+        caps = captions_map.get(vid_id) or s.get("captions")
+        assessment = assess_source_stream_quality(metadata=s, captions=caps)
+        item = dict(s)
+        item["source_quality"] = assessment
+        item["quality_score"] = assessment["quality_score"]
+        item["is_eligible"] = assessment["is_eligible"]
+        scored_sources.append(item)
+
+    scored_sources.sort(key=lambda x: (1 if x["is_eligible"] else 0, x["quality_score"]), reverse=True)
+    return scored_sources

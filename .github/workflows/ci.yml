@@ -1,0 +1,50 @@
+name: Continuous Integration
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install System Dependencies (FFmpeg)
+        run: |
+          if ! command -v ffmpeg &> /dev/null; then
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="15"
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+
+      - name: Install Python Dependencies
+        run: |
+          pip install --upgrade pip
+          pip uninstall -y opencv-python opencv-contrib-python opencv-python-headless opencv-contrib-python-headless || true
+          pip install -r requirements.txt
+          pip install --force-reinstall "opencv-python-headless==4.10.0.84"
+          pip install pytest
+
+      - name: Run Test Suite
+        env:
+          GEMINI_ENABLED: "false"
+          KEEP_OUTPUT: "1"
+        run: |
+          pytest -q

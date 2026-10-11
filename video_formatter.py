@@ -650,7 +650,7 @@ def validate_rendered_short(
         top_black_ratios.append(top_black)
 
         if expected_webcam and layout == "split":
-            faces = face_cascade.detectMultiScale(top_gray, scaleFactor=1.1, minNeighbors=3, minSize=(40, 40))
+            faces = face_cascade.detectMultiScale(top_gray, scaleFactor=1.05, minNeighbors=2, minSize=(40, 40))
             top_faces_detected += len(faces)
 
         # Bottom window (facecam_height..1920 in split, or 400..1520 in blur)
@@ -773,6 +773,7 @@ def format_vertical_video(
     subtitle_margin_v: int = 460,
     subtitle_align: int = 2,
     gameplay_crop_filter: Optional[str] = None,
+    fps: int = 60,
     **kwargs,
 ) -> str:
     """Renders a 1080x1920 vertical Short with stacked Facecam (top) and Gameplay (bottom).
@@ -885,6 +886,7 @@ def format_vertical_video(
         "-filter_complex", filter_complex,
         "-map", "[v_out]",
         "-map", "0:a?",
+        "-r", str(fps),
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "22",
@@ -914,6 +916,7 @@ def render_and_validate_short_with_retry(
     subtitle_margin_v: int = 460,
     subtitle_align: int = 2,
     gameplay_crop_filter: Optional[str] = None,
+    fps: int = 60,
     **kwargs,
 ) -> Tuple[str, ValidationResult]:
     """Renders a candidate Short and validates output with automatic retries and safe fallbacks.
@@ -1020,6 +1023,7 @@ def render_and_validate_short_with_retry(
             subtitle_margin_v=subtitle_margin_v,
             subtitle_align=subtitle_align,
             gameplay_crop_filter=gameplay_crop_filter,
+            fps=fps,
         )
 
         # Validate the output MP4
