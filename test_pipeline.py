@@ -348,6 +348,8 @@ def render_short(
     raw_slice_path = os.path.join("downloads", raw_slice_filename)
     ass_subtitle_path = os.path.join("downloads", f"{video_id}_subs_clip{clip_index}_{int(start_time)}s.ass")
     final_short_path = os.path.join(output_dir, f"short_{clip_index}_{safe_slug}.mp4")
+    if os.path.exists(final_short_path):
+        final_short_path = os.path.join(output_dir, f"short_{clip_index}_{safe_slug}_{int(time.time())}.mp4")
 
     print("\n" + "=" * 80)
     print(f"  RENDERING LLM-APPROVED SHORT #{clip_index}: {viral_title}")

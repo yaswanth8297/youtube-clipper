@@ -8,7 +8,10 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 # YouTube Data API upload scope
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
 
 
 def format_short_title(raw_title: str, max_length: int = 100) -> str:
@@ -66,7 +69,7 @@ class YouTubePublisher:
     def __init__(
         self,
         client_secrets_file: str = "client_secret.json",
-        token_file: str = "token.pickle",
+        token_file: str = "token.json",
     ):
         # Auto-detect client secrets file if alternative standard name exists
         resolved_secrets = client_secrets_file
@@ -145,6 +148,42 @@ class YouTubePublisher:
             print(f"[Publisher] OAuth 2.0 token successfully saved to {self.token_file}")
 
         return creds
+
+    def get_authenticated_channel(self) -> Dict[str, str]:
+        """Queries and returns the authenticated channel metadata."""
+        try:
+            resp = cast(Any, self.youtube).channels().list(mine=True, part="snippet").execute()
+            items = resp.get("items", [])
+            if items:
+                ch = items[0]
+                return {
+                    "id": ch.get("id", ""),
+                    "title": ch.get("snippet", {}).get("title", ""),
+                    "custom_url": ch.get("snippet", {}).get("customUrl", ""),
+                }
+        except Exception as e:
+            print(f"[Publisher] Channel verification check notice: {e}")
+        return {"id": "", "title": "", "custom_url": ""}
+
+    def check_duplicate_upload(self, title: str) -> bool:
+        """Checks if a video with the same title already exists in recent channel uploads."""
+        try:
+            ch_resp = cast(Any, self.youtube).channels().list(mine=True, part="contentDetails").execute()
+            items = ch_resp.get("items", [])
+            if not items:
+                return False
+            uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+            pl_resp = cast(Any, self.youtube).playlistItems().list(
+                playlistId=uploads_id, part="snippet", maxResults=25
+            ).execute()
+            clean_target = format_short_title(title).lower().strip()
+            for p_item in pl_resp.get("items", []):
+                existing_title = p_item.get("snippet", {}).get("title", "").lower().strip()
+                if clean_target == existing_title:
+                    return True
+        except Exception as e:
+            print(f"[Publisher] Warning checking duplicate upload: {e}")
+        return False
 
     def upload_short(
         self,
@@ -236,6 +275,11 @@ class YouTubePublisher:
         print(f"  * File Path    : {video_path} ({os.path.getsize(video_path) / (1024 * 1024):.2f} MB)")
         print("=" * 80)
 
+        # Duplicate check on channel to prevent double uploads
+        if self.check_duplicate_upload(final_title):
+            print(f"\n[Publisher] Guard: Video with title '{final_title}' already exists on channel. Aborting upload to prevent duplicate.")
+            raise ValueError(f"Duplicate upload aborted: '{final_title}' already exists on target channel.")
+
         # 4MB chunk size for reliable resumable upload
         media = MediaFileUpload(
             video_path,
@@ -262,17 +306,35 @@ class YouTubePublisher:
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         shorts_url = f"https://www.youtube.com/shorts/{video_id}"
 
+        # Post-upload API verification
+        verified_privacy = privacy_status
+        upload_processing_status = "uploaded"
+        try:
+            v_check = cast(Any, self.youtube).videos().list(id=video_id, part="snippet,status").execute()
+            items = v_check.get("items", [])
+            if items:
+                v_st = items[0].get("status", {})
+                verified_privacy = v_st.get("privacyStatus", privacy_status)
+                upload_processing_status = v_st.get("uploadStatus", "uploaded")
+                print(f"  * YouTube API Verified Privacy   : {verified_privacy.upper()}")
+                print(f"  * YouTube API Processing Status  : {upload_processing_status.upper()}")
+        except Exception as e:
+            print(f"  * Post-upload API verification notice: {e}")
+
         print("=" * 80)
         print(f"  UPLOAD COMPLETE! Video ID: {video_id}")
         print(f"  * YouTube Watch URL : {watch_url}")
         print(f"  * YouTube Shorts URL: {shorts_url}")
-        print(f"  * Current Status    : {privacy_status.upper()}")
+        print(f"  * Verified Status   : {verified_privacy.upper()}")
+        print(f"  * Processing Status : {upload_processing_status.upper()}")
         print("=" * 80 + "\n")
 
         return {
             "id": video_id,
+            "video_id": video_id,
             "url": watch_url,
             "shorts_url": shorts_url,
             "title": final_title,
-            "privacy_status": privacy_status,
+            "privacy_status": verified_privacy,
+            "upload_status": upload_processing_status,
         }

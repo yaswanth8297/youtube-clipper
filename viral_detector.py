@@ -69,6 +69,10 @@ PAYOFF_TRIGGERS = [
     r"\b(already\s+drowning\s+anyways|before\s+you\s+die|what\s+did\s+i\s+do|you\s+idiot)\b",
     r"\b(escaped|escape|survived|got\s+him|killed|not\s+killing|clutch|it\s+worked|they\s+were\s+everywhere)\b",
     r"\b(saved\s+you\s+like|\d+\s+mil|\d+\s+million\s+bounty|new\s+record|that\s+was\s+so\s+close|knew\s+how\s+to\s+escape|never\s+going\s+to\s+trap)\b",
+    r"\b(cheating|cheat|cheated|that's\s+cheating|thats\s+cheating|illegal|illegal\s+mod|hacker|hacking|hack|glitch|mod\s+for|code\s+you\s+this|banned|ban)\b",
+    r"\b(auction|bid|bought\s+it|buy\s+it|sold\s+it|outbid|\d+\s+billion|\d+\s+bill|richest|so\s+much\s+money)\b",
+    r"\b(we\s+did\s+it|i\s+did\s+it|it's\s+over|its\s+over|game\s+over|let's\s+go|lets\s+go|gg|unbelievable)\b",
+    r"\b(oh\s+my\s+god|oh\s+my\s+gosh|what\s+the\s+heck|no\s+way|screaming|screamed)\b",
 ]
 
 CONTEXT_PENALTY_TRIGGERS = [
@@ -598,6 +602,12 @@ def calculate_heuristic_viral_score(
         if re.search(pat, text_lower):
             payoff_score += 7.0
             break
+
+    # Auditory reaction climax payoff: multiple reaction spikes with vocal excitement
+    if payoff_score < 14.0 and audio_spike_count >= 1:
+        exclamations = transcript_text.count("!") + transcript_text.count("?")
+        if exclamations >= 2:
+            payoff_score += 5.0
 
     # Check for incoherent transition cues mid-clip
     has_incoherent_transition = any(re.search(pat, text_lower) for pat in INCOHERENT_TRANSITION_PATTERNS)
