@@ -8,12 +8,12 @@ on:
       publish:
         description: 'Publish to YouTube? (Must be TRUE and dry_run must be FALSE)'
         required: false
-        default: false
+        default: true
         type: boolean
       dry_run:
         description: 'Dry run mode (Default true. Uncheck to allow publishing)'
         required: false
-        default: true
+        default: false
         type: boolean
 
 concurrency:
