@@ -1,14 +1,14 @@
 {
   "channel": "@dr.donut_clipzzz",
-  "last_updated": "2026-10-12T15:03:59.873757+00:00",
-  "total_uploads_analyzed": 55,
-  "videos_over_1k": 27,
+  "last_updated": "2026-10-12T15:21:58.961994+00:00",
+  "total_uploads_analyzed": 58,
+  "videos_over_1k": 29,
   "benchmarks": {
     "max_views": 27888,
     "top_tier_views_threshold": 5000,
     "high_tier_views_threshold": 1000,
     "early_velocity_threshold_views_per_hour": 180.0,
-    "fast_velocity_count": 4
+    "fast_velocity_count": 5
   },
   "winning_patterns": [
     {
