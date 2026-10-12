@@ -27,7 +27,7 @@ HIGH_HOOK_TRIGGERS = [
     r"\b(who\s+agrees|the\s+plan\s+was|butterfly\s+effect|secret\s+base|triangulat)\b",
     r"\b(we're\s+already\s+dying|you\s+idiot|what\s+did\s+i\s+do|be\s+careful)\b",
     r"\b(watch\s+this|watch\s+i'm|you\s+won't\s+believe|he\s+actually|caught|look\s+at\s+this|look\s+at\s+him)\b",
-    r"\b(bounty|trap|trapped|escape|hunting|everywhere|oh\s+my\s+gosh|oh\s+my\s+god|holy|watch\s+out)\b",
+    r"\b(bounty|trap|trapped|escape|hunting|everywhere|watch\s+out)\b",
     r"\b(wait\s+i\s+can't|why\s+can't\s+i|can't\s+i\s+eat|eat\s+a\s+(?:g\s+|chorus\s+)?fruit|how\s+did\s+he\s+get\s+out|cannot\s+escape|look\s+at\s+your\s+bounty)\b",
 ]
 
@@ -96,7 +96,7 @@ def detect_dynamic_hook_onset(
     candidate_window: Tuple[float, float],
     transcript_segments: List[Dict[str, Any]],
     audio_spikes: Optional[List[float]] = None,
-    max_search_forward: float = 12.0,
+    max_search_forward: float = 24.0,
     max_search_backward: float = 8.0,
 ) -> Dict[str, Any]:
     """Dynamically locates the true onset of a compelling event, question, exclamation, or reaction.
@@ -386,11 +386,13 @@ def evaluate_opening_candidates(
     cand_a_score = 6.5  # Baseline
 
     # 2. Candidate B: Dynamic dialogue / curiosity hook onset
+    first_spike = min([s for s in audio_spikes if raw_start <= s <= raw_end - 12.0], default=None)
+    fwd_limit = max(12.0, min(raw_end - raw_start - 14.0, (first_spike - raw_start + 4.0) if first_spike else 28.0))
     dynamic_hook = detect_dynamic_hook_onset(
         candidate_window=(raw_start, raw_end),
         transcript_segments=transcript_segments,
         audio_spikes=audio_spikes,
-        max_search_forward=12.0,
+        max_search_forward=fwd_limit,
         max_search_backward=8.0,
     )
     cand_b_start = dynamic_hook["onset_start"]
@@ -402,9 +404,9 @@ def evaluate_opening_candidates(
     cand_c_score = 5.5
     cand_c_reason = "No distinct reaction spike"
     if audio_spikes:
-        nearby = [s for s in audio_spikes if raw_start <= s <= raw_start + 8.0]
-        if nearby:
-            peak_spike = nearby[0]
+        valid_spikes = [s for s in audio_spikes if raw_start <= s <= raw_end - 12.0]
+        if valid_spikes:
+            peak_spike = valid_spikes[0]
             pre_words = [w for w in window_words if w["start"] <= peak_spike]
             if pre_words:
                 cand_c_start = pre_words[-1]["start"]
@@ -563,28 +565,75 @@ def calculate_heuristic_viral_score(
     # 1. Hook Strength (0-20)
     hook_score = 9.0
     first_few = " ".join(words[:8]) if words else ""
+    first_window = " ".join(words[:16]) if words else ""
     matched_hook_pattern = False
-    for pat in HIGH_HOOK_TRIGGERS:
-        if re.search(pat, first_few):
-            hook_score += 8.0
-            matched_hook_pattern = True
-            break
 
-    for pat in QUESTION_HOOK_PATTERNS + EXCLAMATION_HOOK_PATTERNS + GAMEPLAY_EVENT_HOOK_PATTERNS:
-        if re.search(pat, first_few):
+    # A. Question hooks that immediately create curiosity
+    for pat in QUESTION_HOOK_PATTERNS:
+        if re.search(pat, first_window) or ("?" in first_window and len(words) >= 4):
             hook_score = max(hook_score, 16.0)
             matched_hook_pattern = True
             break
 
+    # B. Gameplay event / high-stakes premise hooks
+    if not matched_hook_pattern:
+        for pat in GAMEPLAY_EVENT_HOOK_PATTERNS:
+            if re.search(pat, first_window):
+                hook_score = max(hook_score, 15.5)
+                matched_hook_pattern = True
+                break
+
+    # C. Joke premise / curiosity trigger
+    if not matched_hook_pattern:
+        for pat in JOKE_PREMISE_HOOK_PATTERNS:
+            if re.search(pat, first_window):
+                hook_score = max(hook_score, 15.0)
+                matched_hook_pattern = True
+                break
+
+    # D. High stakes triggers (bounty, trap, etc.)
+    if not matched_hook_pattern:
+        for pat in HIGH_HOOK_TRIGGERS:
+            if re.search(pat, first_window):
+                hook_score = max(hook_score, 15.0)
+                matched_hook_pattern = True
+                break
+
+    # E. Exclamation / reaction hooks: verify context, curiosity, or immediate reason to keep watching!
+    if not matched_hook_pattern:
+        for pat in EXCLAMATION_HOOK_PATTERNS + [r"\b(oh\s+my\s+(?:god|gosh)|holy)\b"]:
+            if re.search(pat, first_window):
+                # Verify that opening actually creates context, curiosity, or an immediate reason to keep watching
+                has_question_or_curiosity = any(q in first_window for q in [
+                    "?", "what", "why", "how", "who", "where", "did you", "did he", "is that", "can we", "can you", "wait", "curious"
+                ])
+                has_situation_cue = any(c in first_window for c in [
+                    "bounty", "trap", "trapped", "mod", "minecraft", "dying", "drowning",
+                    "oxygen", "clutch", "caught", "escape", "hunt", "hunting", "kill",
+                    "pvp", "crystal", "totem", "toteming", "offhand", "raid", "elytra",
+                    "obsidian", "bedrock", "so close", "close"
+                ])
+                has_premise = any(p in first_window for p in [
+                    "look at", "watch this", "ask claude", "code you", "he actually",
+                    "you idiot", "we're already", "can't believe", "i've seen this", "they clipped"
+                ])
+                if has_question_or_curiosity or has_situation_cue or has_premise:
+                    hook_score = max(hook_score, 16.0)
+                    matched_hook_pattern = True
+                else:
+                    # Isolated scream/exclamation with NO context or curiosity: modest bump only, fails floor (< 12.0)
+                    hook_score = max(hook_score, 10.5)
+                break
+
     # Penalty for false hook or conversational rambling
     for pat in FALSE_HOOK_PATTERNS:
-        if re.search(pat, first_few):
+        if re.search(pat, first_window):
             hook_score -= 6.0
             break
 
     # Penalty for stream alert / raid interruption near opening
     for pat in STREAM_ALERT_INTERRUPTION_PATTERNS:
-        if re.search(pat, first_few):
+        if re.search(pat, first_window):
             hook_score -= 8.0
             break
 

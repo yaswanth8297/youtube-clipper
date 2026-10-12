@@ -659,6 +659,9 @@ def extract_transcript_in_window(
         s_text = seg.get("text", "").strip()
 
         if s_end >= start_time and s_start <= end_time:
+            # Skip rolling subtitle precursors that started well before start_time when covered by subsequent segment
+            if s_start < start_time - 3.0 and any(s_start < float(o.get("start", 0.0)) <= start_time + 0.5 for o in transcript_segments):
+                continue
             overlapping_segments.append({
                 "start": s_start,
                 "end": s_end,
@@ -816,6 +819,8 @@ def refine_clip_boundaries(
         transcript_segments,
         audio_spikes,
         hook_sentence=hook_sentence,
+        max_forward_drift=3.0,
+        max_backward_drift=1.5,
     )
 
     buffered_end = ref_end + cooldown_buffer

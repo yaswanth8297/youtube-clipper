@@ -1370,5 +1370,106 @@ class TestTranscriptAwareDiscoveryAndTitleIntegrity(unittest.TestCase):
             self.assertTrue(os.path.exists(out_file))
 
 
+class TestHookBoundaryAndQualityRegressions(unittest.TestCase):
+    """Regression suite covering hook scoring, boundary selection, misleading titles, and payoff coherence."""
+
+    def test_weak_rambling_opening_fails_hook_floor(self):
+        """Verifies rambling lead-in dialogue scores < 12.0 and fails scroll-stop gate."""
+        text = "familiar for some reason, but I'll give it like a two out of 10. Um, go up to this guy. He makes videos."
+        res = calculate_heuristic_viral_score(text, duration=25.0)
+        self.assertLess(res["breakdown"]["hook_strength"], 12.0)
+        self.assertFalse(res["scroll_stop_worthy"])
+
+    def test_pure_scream_without_context_fails_hook_floor(self):
+        """Verifies isolated scream/exclamation without context, curiosity, or premise fails hook floor (< 12.0)."""
+        text = ">> [screaming] OH MY GOD! OH MY GOSH! Shoot. That was loud."
+        res = calculate_heuristic_viral_score(text, duration=20.0)
+        self.assertLess(res["breakdown"]["hook_strength"], 12.0)
+        self.assertFalse(res["scroll_stop_worthy"])
+
+    def test_stream_setup_chatter_fails_hook_gate(self):
+        """Verifies stream setup chatter is penalized and fails hook gate."""
+        text = "Is my mic working? Can you hear me? What should we do today on stream guys?"
+        res = calculate_heuristic_viral_score(text, duration=20.0)
+        self.assertLess(res["breakdown"]["hook_strength"], 12.0)
+        self.assertFalse(res["scroll_stop_worthy"])
+
+    def test_strong_hook_with_context_and_curiosity_passes(self):
+        """Verifies exclamation coupled with context and curiosity achieves >= 16.0 hook score."""
+        text = (
+            "MINECRAFT. [screaming] OH MY GOD. What is this? Ask Claude to code you this mod. "
+            "Could you implement a mod for Java Edition that implements a 0.5 second click and drag lock on? "
+            "That'd be cheating, wouldn't it?"
+        )
+        res = calculate_heuristic_viral_score(text, duration=25.0, audio_spike_count=2)
+        self.assertGreaterEqual(res["breakdown"]["hook_strength"], 16.0)
+        self.assertGreaterEqual(res["breakdown"]["payoff_strength"], 16.0)
+        self.assertTrue(res["scroll_stop_worthy"])
+
+    def test_question_hook_passes(self):
+        """Verifies immediate curiosity question hook achieves >= 16.0 hook score."""
+        text = "Why can't I eat? How did he get out of the stasis trap? Hit him out of the corner!"
+        res = calculate_heuristic_viral_score(text, duration=22.0)
+        self.assertGreaterEqual(res["breakdown"]["hook_strength"], 16.0)
+
+    def test_boundary_selection_prunes_lead_in_dialogue(self):
+        """Verifies evaluate_opening_candidates selects authentic hook onset over 20s of rambling lead-in."""
+        from viral_detector import evaluate_opening_candidates
+        caps = [
+            {"start": 1775.0, "end": 1780.0, "text": "familiar for some reason, but I'll give it like a two out of 10."},
+            {"start": 1780.0, "end": 1785.0, "text": "Um, go up to this guy. I watched it in his news video."},
+            {"start": 1785.0, "end": 1790.0, "text": "videos. I tested forgotten metas on SMPP to see if they're good again. Okay."},
+            {"start": 1790.0, "end": 1794.0, "text": "Thank you, baby."},
+            {"start": 1794.0, "end": 1798.0, "text": "That was loud. Shoot."},
+            {"start": 1798.0, "end": 1801.0, "text": "Oh, baby. They clipped your live stream, maybe."},
+            {"start": 1801.0, "end": 1804.0, "text": "MINECRAFT. [screaming]"},
+            {"start": 1804.0, "end": 1809.0, "text": "OH MY GOD. I'VE SEEN THIS. What is this?"},
+            {"start": 1809.0, "end": 1815.0, "text": "What is this? Ask Claude to code you this mod for toteming."},
+            {"start": 1815.0, "end": 1826.0, "text": "Could you implement a mod for Java Edition that implements lock on? That'd be cheating."},
+        ]
+        opening_eval = evaluate_opening_candidates(
+            candidate_window=(1779.0, 1826.0),
+            transcript_segments=caps,
+            audio_spikes=[1801.6, 1815.0],
+        )
+        selected_start = opening_eval["selected_start"]
+        # Must select the hook onset near 1801-1804s, NOT the rambling lead-in at 1779s or 1785s
+        self.assertGreaterEqual(selected_start, 1800.0)
+        self.assertLessEqual(selected_start, 1805.0)
+
+    def test_misleading_title_rejected(self):
+        """Verifies title claiming false ungrounded event (caught hacking/scammed) is rejected with accuracy < 8.0."""
+        from title_generator import score_title_detailed
+        transcript = (
+            "We have been flying with an elytra on the Nether roof for three minutes "
+            "and we found an unrated farm. I apologize guys, I was entirely wrong."
+        )
+        ev_data = {"category": "GENERAL_GAMEPLAY", "event_summary": "Nether roof base search"}
+        res = score_title_detailed(
+            title="DrDonut GOT CAUGHT HACKING ON SMP! 💀",
+            event_summary_data=ev_data,
+            transcript_text=transcript,
+            stream_title="Nether roof search",
+        )
+        self.assertTrue(res["is_rejected"])
+        self.assertLess(res["accuracy"], 8.0)
+
+    def test_clip_lacking_coherent_payoff_penalized(self):
+        """Verifies clips with unresolved cutoffs or incoherent topic transitions suffer payoff penalties."""
+        # Unresolved cutoff
+        trailing_text = "Wait what is he doing in the base? He placed down obsidian and then so what because the"
+        res_trailing = calculate_heuristic_viral_score(trailing_text, duration=25.0)
+        self.assertLess(res_trailing["breakdown"]["payoff_strength"], 14.0)
+
+        # Incoherent media transition
+        incoherent_text = (
+            "Look at this crazy Minecraft clutch crystal pvp! Moving on to the next meme from chat, "
+            "open this other tab."
+        )
+        res_incoherent = calculate_heuristic_viral_score(incoherent_text, duration=25.0)
+        self.assertTrue(res_incoherent["has_incoherent_transition"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
