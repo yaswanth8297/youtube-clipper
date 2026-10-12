@@ -6,12 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Explicit opt-in: publish to YouTube (default: false)'
+        description: 'Publish to YouTube? (Must be TRUE and dry_run must be FALSE)'
         required: false
         default: false
         type: boolean
       dry_run:
-        description: 'Manual dry run (do not publish)'
+        description: 'Dry run mode (Default true. Uncheck to allow publishing)'
         required: false
         default: true
         type: boolean
@@ -146,6 +146,11 @@ jobs:
 
       - name: Run Daily Autopilot Pipeline
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH }}
+          VAR_ENABLE_PRODUCTION_PUBLISH: ${{ vars.ENABLE_PRODUCTION_PUBLISH }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
@@ -158,24 +163,46 @@ jobs:
           python -u -c "import daily_autopilot; print('daily_autopilot import: OK')"
           
           echo "=== Evaluating publishing authorization ==="
+          RAW_PUBLISH="$(echo "$INPUT_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+          RAW_DRY_RUN="$(echo "$INPUT_DRY_RUN" | tr '[:upper:]' '[:lower:]' | xargs)"
+          
+          if [ -z "$RAW_DRY_RUN" ]; then
+            RAW_DRY_RUN="true"
+          fi
+          if [ -z "$RAW_PUBLISH" ]; then
+            RAW_PUBLISH="false"
+          fi
+
+          echo "Event: $EVENT_NAME"
+          echo "Raw inputs: publish='$INPUT_PUBLISH', dry_run='$INPUT_DRY_RUN'"
+          echo "Evaluated inputs: publish='$RAW_PUBLISH', dry_run='$RAW_DRY_RUN'"
+
           PUBLISH_OPT_IN="false"
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ github.event.inputs.publish }}" = "true" ] && [ "${{ github.event.inputs.dry_run }}" != "true" ]; then
-              echo "Manual workflow dispatch requested publishing with publish=true."
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$RAW_PUBLISH" = "true" ] && [ "$RAW_DRY_RUN" = "false" ]; then
+              echo "Explicit manual publishing authorized: publish=true AND dry_run=false."
               PUBLISH_OPT_IN="true"
             else
-              echo "Manual workflow dispatch did not opt-in to publishing."
+              echo "Manual workflow dispatch did not opt-in to publishing:"
+              if [ "$RAW_PUBLISH" != "true" ]; then
+                echo "  * publish is '$RAW_PUBLISH' (must be 'true')"
+              fi
+              if [ "$RAW_DRY_RUN" != "false" ]; then
+                echo "  * dry_run is '$RAW_DRY_RUN' (must be explicitly 'false')"
+              fi
             fi
-          elif [ "${{ github.event_name }}" = "schedule" ]; then
-            if [ "${{ vars.ENABLE_SCHEDULED_PUBLISH }}" = "true" ] || [ "${{ vars.ENABLE_PRODUCTION_PUBLISH }}" = "true" ]; then
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            PROD_VAR="$(echo "$VAR_ENABLE_PRODUCTION_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$SCHED_VAR" = "true" ] || [ "$PROD_VAR" = "true" ]; then
               echo "Scheduled workflow has explicit repository variable authorization for publishing."
               PUBLISH_OPT_IN="true"
             else
               echo "Scheduled workflow does not have explicit publishing variable enabled."
             fi
           else
-            echo "Event '${{ github.event_name }}' strictly defaults to safe dry-run mode."
+            echo "Event '$EVENT_NAME' strictly defaults to safe dry-run mode."
           fi
 
           echo "=== Starting pipeline ==="

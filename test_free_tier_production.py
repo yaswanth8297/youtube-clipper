@@ -619,26 +619,59 @@ class TestFreeTierProductionSuite(unittest.TestCase):
         args_no_pub = test_parser.parse_args(["--check-now", "--no-publish"])
         self.assertFalse(args_no_pub.publish)
 
-        # Test simulated GitHub Actions input logic:
-        # If inputs are empty/missing, dry-run must be selected
-        def evaluate_github_workflow_publish_mode(event_name, inputs, vars_map):
-            publish_opt_in = False
-            if event_name == "workflow_dispatch":
-                if inputs.get("publish") == "true" and inputs.get("dry_run") != "true":
-                    publish_opt_in = True
-            elif event_name == "schedule":
-                if vars_map.get("ENABLE_SCHEDULED_PUBLISH") == "true" or vars_map.get("ENABLE_PRODUCTION_PUBLISH") == "true":
-                    publish_opt_in = True
-            return publish_opt_in
+        # Test GitHub Actions workflow publishing authorization logic from daily_autopilot
+        from daily_autopilot import evaluate_workflow_publishing_authorization
 
-        # Empty inputs on workflow_dispatch -> False
-        self.assertFalse(evaluate_github_workflow_publish_mode("workflow_dispatch", {}, {}))
-        # Missing inputs on push -> False
-        self.assertFalse(evaluate_github_workflow_publish_mode("push", {}, {}))
-        # Scheduled run without explicit opt-in var -> False
-        self.assertFalse(evaluate_github_workflow_publish_mode("schedule", {}, {}))
-        # Explicit dry_run=true -> False
-        self.assertFalse(evaluate_github_workflow_publish_mode("workflow_dispatch", {"publish": "true", "dry_run": "true"}, {}))
+        # 1. Empty/default inputs on workflow_dispatch -> False (safe dry-run)
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {}, {})
+        self.assertFalse(auth)
+        self.assertIn("must be explicitly true", reason)
+
+        # 2. Default manual UI state (publish=false, dry_run=true) -> False
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "false", "dry_run": "true"}, {})
+        self.assertFalse(auth)
+
+        # 3. User checks publish but forgets to uncheck dry_run (publish=true, dry_run=true) -> False
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "true", "dry_run": "true"}, {})
+        self.assertFalse(auth)
+        self.assertIn("dry_run is 'true' (must be explicitly false)", reason)
+
+        # 4. Omitted dry_run with publish=true -> False (defaults to dry-run)
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "true"}, {})
+        self.assertFalse(auth)
+
+        # 5. User disables dry_run but did not check publish -> False
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "false", "dry_run": "false"}, {})
+        self.assertFalse(auth)
+
+        # 6. Explicitly authorized manual publishing (publish=true AND dry_run=false) -> True
+        auth, reason = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "true", "dry_run": "false"}, {})
+        self.assertTrue(auth)
+        self.assertIn("Explicit manual publishing authorized", reason)
+
+        # 7. Case-insensitive and boolean types supported
+        auth, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": True, "dry_run": False}, {})
+        self.assertTrue(auth)
+        auth, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "TRUE", "dry_run": "FALSE"}, {})
+        self.assertTrue(auth)
+
+        # 8. Scheduled run without explicit opt-in var -> False (unauthorized scheduled run)
+        auth, reason = evaluate_workflow_publishing_authorization("schedule", {}, {})
+        self.assertFalse(auth)
+        self.assertIn("does not have explicit publishing variable enabled", reason)
+
+        # 9. Scheduled run with explicit opt-in var -> True
+        auth, _ = evaluate_workflow_publishing_authorization("schedule", {}, {"ENABLE_SCHEDULED_PUBLISH": "true"})
+        self.assertTrue(auth)
+        auth, _ = evaluate_workflow_publishing_authorization("schedule", {}, {"ENABLE_PRODUCTION_PUBLISH": "true"})
+        self.assertTrue(auth)
+
+        # 10. Non-dispatch events (push, pull_request) -> False
+        auth, reason = evaluate_workflow_publishing_authorization("push", {"publish": "true", "dry_run": "false"}, {})
+        self.assertFalse(auth)
+        self.assertIn("strictly defaults to safe dry-run mode", reason)
+        auth, _ = evaluate_workflow_publishing_authorization("pull_request", {"publish": "true", "dry_run": "false"}, {})
+        self.assertFalse(auth)
 
     # 30. Regression 3: Production publishing requires an explicit opt-in
     def test_30_production_publishing_requires_explicit_opt_in(self):

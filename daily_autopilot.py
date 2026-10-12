@@ -815,6 +815,66 @@ def assert_publishing_guarded(publish: bool, context: str = "") -> None:
         )
 
 
+def evaluate_workflow_publishing_authorization(
+    event_name: str,
+    inputs: Optional[Dict[str, Any]] = None,
+    vars_map: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Evaluates whether GitHub Actions workflow execution is authorized to publish.
+
+    Rules:
+      1. workflow_dispatch: requires publish == True (or 'true') AND dry_run == False (or 'false').
+         Default is dry_run=True, publish=False. If dry_run is omitted, empty, or True,
+         or publish is omitted, empty, or False, returns False.
+      2. schedule: requires ENABLE_SCHEDULED_PUBLISH == 'true' or ENABLE_PRODUCTION_PUBLISH == 'true' in vars_map.
+         Otherwise False.
+      3. Any other event (push, pull_request, etc.): strictly False.
+
+    Returns:
+      Tuple[bool, str]: (is_authorized_to_publish, rationale_message)
+    """
+    inputs = inputs or {}
+    vars_map = vars_map or {}
+    event_clean = (event_name or "").strip().lower()
+
+    if event_clean == "workflow_dispatch":
+        raw_pub = inputs.get("publish")
+        raw_dry = inputs.get("dry_run")
+
+        # Normalize publish: must be explicitly true
+        if isinstance(raw_pub, bool):
+            is_pub = raw_pub
+        else:
+            is_pub = str(raw_pub or "").strip().lower() in ("true", "1", "yes")
+
+        # Normalize dry_run: defaults to True if missing/None/empty
+        if raw_dry is None or raw_dry == "":
+            is_dry = True
+        elif isinstance(raw_dry, bool):
+            is_dry = raw_dry
+        else:
+            is_dry = str(raw_dry).strip().lower() in ("true", "1", "yes")
+
+        if is_pub and not is_dry:
+            return True, "Explicit manual publishing authorized: publish=true AND dry_run=false"
+
+        reasons = []
+        if not is_pub:
+            reasons.append(f"publish is '{raw_pub}' (must be explicitly true)")
+        if is_dry:
+            reasons.append(f"dry_run is '{raw_dry}' (must be explicitly false)")
+        return False, f"Manual workflow dispatch did not opt-in to publishing: {'; '.join(reasons)}"
+
+    if event_clean == "schedule":
+        sched_val = str(vars_map.get("ENABLE_SCHEDULED_PUBLISH", "")).strip().lower()
+        prod_val = str(vars_map.get("ENABLE_PRODUCTION_PUBLISH", "")).strip().lower()
+        if sched_val in ("true", "1", "yes") or prod_val in ("true", "1", "yes"):
+            return True, "Scheduled workflow has explicit repository variable authorization for publishing"
+        return False, "Scheduled workflow does not have explicit publishing variable enabled"
+
+    return False, f"Event '{event_name}' strictly defaults to safe dry-run mode"
+
+
 def run_daily_autopilot(
     youtube_url: Optional[str] = None,
     channel_id: str = DEFAULT_CHANNEL_ID,
