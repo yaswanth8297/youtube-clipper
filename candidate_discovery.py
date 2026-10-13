@@ -1049,6 +1049,7 @@ def pre_rank_candidates(
     transcript_segments: Optional[List[Dict[str, Any]]] = None,
     audio_path: Optional[str] = None,
     max_probe_candidates: int = 6,
+    order_by_score: bool = False,
 ) -> List[Dict[str, Any]]:
     """Deterministically pre-ranks the full candidate pool and selects at most target_count
     distinct, high-potential candidate windows across the stream before expensive
@@ -1213,9 +1214,39 @@ def pre_rank_candidates(
             print(f"    -> #{idx:02d} at {_fmt(cs)} ({cs:.1f}s) | Pre-Score: {c.get('pre_score', 0.0):.1f} | {c.get('reason', '')}")
         print("=" * 80 + "\n")
 
-    # Return sorted by timeline (clip_start) for downstream stages
-    final_cands.sort(key=lambda c: float(c.get("clip_start", 0.0)))
+    if order_by_score:
+        final_cands.sort(key=lambda c: float(c.get("pre_score", 0.0)), reverse=True)
+    else:
+        # Return sorted by timeline (clip_start) for downstream stages
+        final_cands.sort(key=lambda c: float(c.get("clip_start", 0.0)))
     return final_cands
+
+
+def rank_candidates_by_potency(
+    candidates: List[Dict[str, Any]],
+    target_count: Optional[int] = None,
+    min_separation_seconds: float = 60.0,
+    transcript_segments: Optional[List[Dict[str, Any]]] = None,
+    audio_path: Optional[str] = None,
+    verbose: bool = False,
+) -> List[Dict[str, Any]]:
+    """Ranks candidates across the entire candidate pool using multi-signal engagement,
+    hook strength, narrative coherence, payoff, standalone context, and visual quality.
+
+    Filters out duplicate/overlapping moments within min_separation_seconds (default 60s)
+    and returns candidates ordered by potency score descending.
+    """
+    count = target_count if target_count is not None else len(candidates)
+    return pre_rank_candidates(
+        candidates=candidates,
+        target_count=count,
+        min_separation_seconds=min_separation_seconds,
+        verbose=verbose,
+        transcript_segments=transcript_segments,
+        audio_path=audio_path,
+        order_by_score=True,
+    )
+
 
 
 

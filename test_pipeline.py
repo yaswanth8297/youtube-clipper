@@ -443,6 +443,8 @@ def run_pipeline(
     privacy_status: str = "private",
     keep_temp: bool = False,
     font_size: int = 72,
+    max_candidates_to_evaluate: Optional[int] = None,
+    min_qualifying_shorts: int = 3,
 ):
     """Executes the complete YouTube highlight clipper pipeline with Gemini curation."""
     t_source_start = time.time()
@@ -645,8 +647,14 @@ def run_pipeline(
         print("  No highlight candidates found with current thresholds.")
         return {}
 
-    MAX_CANDIDATES_TO_EVALUATE = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
-    target_eval_count = min(len(all_candidates), max_shorts, MAX_CANDIDATES_TO_EVALUATE)
+    if max_candidates_to_evaluate is not None:
+        cand_eval_limit = max_candidates_to_evaluate
+    else:
+        cand_eval_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+
+    target_eval_count = min(len(all_candidates), max(max_shorts, cand_eval_limit))
+    if cand_eval_limit <= 3:
+        target_eval_count = min(len(all_candidates), max_shorts, cand_eval_limit)
 
     from candidate_discovery import pre_rank_candidates
 
@@ -656,10 +664,10 @@ def run_pipeline(
         min_separation_seconds=30.0,
         transcript_segments=captions if captions else None,
         audio_path=audio_path if not captions else None,
-        max_probe_candidates=6,
+        max_probe_candidates=max(6, min(12, target_eval_count)),
     )
-    if len(candidates_to_evaluate) > MAX_CANDIDATES_TO_EVALUATE:
-        candidates_to_evaluate = candidates_to_evaluate[:MAX_CANDIDATES_TO_EVALUATE]
+    if len(candidates_to_evaluate) > cand_eval_limit:
+        candidates_to_evaluate = candidates_to_evaluate[:cand_eval_limit]
     candidates_to_evaluate.sort(key=lambda c: float(c.get("clip_start", 0.0)))
 
     if not candidates_to_evaluate:
@@ -702,6 +710,8 @@ def run_pipeline(
             min_score=min_viral_score,
             model_name=resolved_gemini_model,
             top_k=max_shorts,
+            max_candidates_limit=cand_eval_limit,
+            min_qualifying_shorts=min_qualifying_shorts,
         )
     except Exception as e:
         print(f"[Pipeline Notice] Gemini curation failed ({e}). Falling back to 100% local scoring.")
@@ -714,6 +724,8 @@ def run_pipeline(
             min_score=min_viral_score,
             model_name=resolved_gemini_model,
             top_k=max_shorts,
+            max_candidates_limit=cand_eval_limit,
+            min_qualifying_shorts=min_qualifying_shorts,
         )
     t_llm_ranking = time.time() - t_llm0
 

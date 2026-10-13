@@ -571,8 +571,17 @@ def select_daily_quota_candidates(
             if tier == "TIER_C":
                 continue
 
-            # Title accuracy check
+            # Title accuracy check with smart correction
             title_accuracy = float(c.get("title_accuracy_score", 8.5))
+            if title_accuracy < 8.0:
+                try:
+                    from title_generator import correct_title_for_candidate
+                    stream_t = c.get("source_title", "") or c.get("stream_title", "")
+                    corrected, c = correct_title_for_candidate(c, stream_title=stream_t)
+                    if corrected:
+                        title_accuracy = float(c.get("title_accuracy_score", 0.0))
+                except Exception:
+                    pass
             if title_accuracy < 8.0:
                 continue
 
@@ -650,6 +659,7 @@ def select_daily_quota_candidates(
         "eligible_pool_count": len(eligible_pool),
         "final_selected_count": len(selected),
         "remaining_eligible_count": max(0, remaining_eligible),
+        "eligible_pool": eligible_pool,
     }
 
     return selected, stats
@@ -895,6 +905,7 @@ def run_daily_autopilot(
     gemini_model: Optional[str] = None,
     source_batch_size: int = 1,
     max_source_videos: int = 1,
+    max_candidates_to_evaluate: Optional[int] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Executes the daily automated highlight clipping and publishing pipeline for ONE stream per day.
@@ -907,6 +918,11 @@ def run_daily_autopilot(
       - Prints the DRDONUT DAILY REPORT and stops.
     """
     t_start = time.time()
+    if max_candidates_to_evaluate is None:
+        max_candidates_to_evaluate = kwargs.get(
+            "max_candidates",
+            int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "40"))
+        )
 
     # Step 0: Optional Cheap Gemini Pre-Flight Smoke Test (runs only if Gemini is enabled)
     reset_gemini_run_state()
@@ -994,7 +1010,7 @@ def run_daily_autopilot(
     try:
         pipeline_result = run_pipeline(
             youtube_url=src_url,
-            max_shorts=min(max_shorts, 3),
+            max_shorts=max_shorts,
             min_viral_score=75.0,
             layout=layout,
             gemini_api_key=gemini_api_key,
@@ -1003,6 +1019,8 @@ def run_daily_autopilot(
             publish=False,
             privacy_status=privacy,
             keep_temp=False,
+            max_candidates_to_evaluate=max_candidates_to_evaluate,
+            min_qualifying_shorts=DAILY_MIN_UPLOADS,
         )
     except Exception as e:
         print("\n[Autopilot] Source processing failed:")
@@ -1053,7 +1071,7 @@ def run_daily_autopilot(
         else:
             print("\n[Autopilot] 0 qualifying Shorts found in today's stream. No weak clips will be manufactured.")
 
-    # Incremental Rendering & Publishing
+    # Incremental Rendering & Publishing with Adaptive Failover
     rendered_approved_items: List[Dict[str, Any]] = []
     published_shorts: List[Dict[str, Any]] = []
     report_items: List[Dict[str, Any]] = []
@@ -1063,8 +1081,17 @@ def run_daily_autopilot(
     t_rendering_total = 0.0
     t_upload_total = 0.0
 
+    # Candidate queue and backup pool for adaptive failover
+    candidate_queue: List[Dict[str, Any]] = list(final_selected)
+    eligible_pool: List[Dict[str, Any]] = stats.get("eligible_pool", [])
+    backup_pool: List[Dict[str, Any]] = [c for c in eligible_pool if c not in candidate_queue]
+    approved_count = len(candidate_queue)
+
+    # Target quota: aim for 3-5, with 3 as minimum target
+    target_quota = min(max_shorts, DAILY_TARGET_UPLOADS)
+
     publisher = None
-    if publish and final_selected:
+    if publish and candidate_queue:
         assert_publishing_guarded(publish, "Publisher Initialization")
         try:
             from publisher import YouTubePublisher
@@ -1074,8 +1101,13 @@ def run_daily_autopilot(
         except Exception as e:
             print(f"[Autopilot] Notice: Publisher initialization failed: {e}")
 
-    for idx, candidate in enumerate(final_selected, start=1):
-        print(f"\n[Autopilot Rendering] Rendering Short {idx}/{len(final_selected)}: "
+    attempt_index = 0
+    while candidate_queue:
+        candidate = candidate_queue.pop(0)
+        attempt_index += 1
+        active_rank = (uploaded_count if publish else rendered_count) + 1
+
+        print(f"\n[Autopilot Rendering] Rendering Short attempt #{attempt_index} (Slot #{active_rank}): "
               f"Score: {candidate.get('viral_score')}/100 | Tier: {candidate.get('tier')} | "
               f"[{candidate.get('refined_start', 0.0):.1f}s -> {candidate.get('refined_end', 0.0):.1f}s] | "
               f"'{candidate.get('title')}'")
@@ -1085,7 +1117,7 @@ def run_daily_autopilot(
                 youtube_url=candidate["source_url"],
                 video_id=candidate["source_video_id"],
                 curated_clip=candidate,
-                clip_index=idx,
+                clip_index=attempt_index,
                 output_dir=output_dir,
                 layout=layout,
                 blur_aspect="16:9",
@@ -1094,15 +1126,25 @@ def run_daily_autopilot(
             )
             t_rendering_total += (time.time() - t_r0)
         except Exception as e:
-            print(f"[Autopilot Rendering] Error rendering candidate #{idx}: {e}")
+            print(f"[Autopilot Rendering] Error rendering candidate #{attempt_index}: {e}")
             failed_count += 1
+            if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota):
+                next_cand = backup_pool.pop(0)
+                candidate_queue.append(next_cand)
+                approved_count += 1
+                print(f"[Autopilot Recovery] Added backup candidate after render error: '{next_cand.get('title')}'")
             continue
 
         val_result = candidate.get("validation_result")
         val_dict = val_result.to_dict() if val_result else {}
         if val_result and not val_result.is_valid:
-            print(f"[Autopilot Quality Gate] Short #{idx} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
+            print(f"[Autopilot Quality Gate] Short #{attempt_index} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
             failed_count += 1
+            if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota):
+                next_cand = backup_pool.pop(0)
+                candidate_queue.append(next_cand)
+                approved_count += 1
+                print(f"[Autopilot Recovery] Added backup candidate after validation failure: '{next_cand.get('title')}'")
             continue
 
         rendered_count += 1
@@ -1110,17 +1152,21 @@ def run_daily_autopilot(
             "path": short_path,
             "clip": candidate,
             "validation": val_dict,
-            "clip_index": idx,
+            "clip_index": attempt_index,
         })
 
         # Section 8: INCREMENTAL UPLOAD - publish immediately once validated
         if publish:
-            assert_publishing_guarded(publish, f"Short #{idx}")
+            assert_publishing_guarded(publish, f"Short #{attempt_index}")
             if not publisher:
-                print(f"[Autopilot Publishing] Error: Publisher is not initialized. Cannot upload Short #{idx}.")
+                print(f"[Autopilot Publishing] Error: Publisher is not initialized. Cannot upload Short #{attempt_index}.")
                 failed_count += 1
+                if backup_pool and uploaded_count < target_quota:
+                    next_cand = backup_pool.pop(0)
+                    candidate_queue.append(next_cand)
+                    approved_count += 1
                 report_items.append({
-                    "rank": idx,
+                    "rank": active_rank,
                     "score": candidate.get("viral_score"),
                     "tier": candidate.get("tier"),
                     "source_video": src_id,
@@ -1133,7 +1179,7 @@ def run_daily_autopilot(
                 })
             else:
                 meta = candidate.get("metadata") or {
-                    "title": candidate.get("title", f"DrDonut Highlight #{idx} 🔥"),
+                    "title": candidate.get("title", f"DrDonut Highlight #{active_rank} 🔥"),
                     "description": candidate.get("description", "DrDonut with a crazy stream play! Subscribe for daily clips! 🚀"),
                     "tags": candidate.get("tags") or ["DrDonut", "Minecraft", "LifestealSMP", "Shorts"],
                     "hashtags": candidate.get("hashtags") or "#DrDonut #Minecraft #Shorts",
@@ -1149,10 +1195,17 @@ def run_daily_autopilot(
                         cooldown_seconds=cd,
                     )
                     t_upload_total += (time.time() - t_u0)
+
+                    # Post-upload API verification
+                    pub_video_id = pub_res.get("video_id") or pub_res.get("id")
+                    pub_upload_status = str(pub_res.get("upload_status", "")).lower()
+                    if not pub_video_id or pub_upload_status in ("failed", "rejected"):
+                        raise RuntimeError(f"YouTube API upload unverified or failed: id={pub_video_id}, status={pub_upload_status}")
+
                     published_shorts.append(pub_res)
                     uploaded_count += 1
                     report_items.append({
-                        "rank": idx,
+                        "rank": active_rank,
                         "score": candidate.get("viral_score"),
                         "tier": candidate.get("tier"),
                         "source_video": src_id,
@@ -1161,14 +1214,22 @@ def run_daily_autopilot(
                         "standalone_score": candidate.get("standalone_score", 8.0),
                         "title": meta.get("title"),
                         "upload_status": "SUCCESS",
-                        "youtube_video_id": pub_res.get("video_id", "N/A"),
+                        "youtube_video_id": pub_video_id,
                     })
-                    print(f"[Autopilot Publishing] Short #{idx} uploaded successfully: {pub_res.get('shorts_url', pub_res.get('url'))}")
+                    print(f"[Autopilot Publishing] Short #{active_rank} uploaded successfully: {pub_res.get('shorts_url', pub_res.get('url'))}")
+                    if uploaded_count >= target_quota:
+                        print(f"[Autopilot Publishing] Reached daily target quota of {uploaded_count} uploads. Stopping queue.")
+                        break
                 except Exception as e:
-                    print(f"[Autopilot] Upload error for Short #{idx} ('{meta['title']}'): {e}")
+                    print(f"[Autopilot] Upload error for Short #{attempt_index} ('{meta['title']}'): {e}")
                     failed_count += 1
+                    if backup_pool and uploaded_count < target_quota:
+                        next_cand = backup_pool.pop(0)
+                        candidate_queue.append(next_cand)
+                        approved_count += 1
+                        print(f"[Autopilot Recovery] Added backup candidate after upload failure: '{next_cand.get('title')}'")
                     report_items.append({
-                        "rank": idx,
+                        "rank": active_rank,
                         "score": candidate.get("viral_score"),
                         "tier": candidate.get("tier"),
                         "source_video": src_id,
@@ -1182,7 +1243,7 @@ def run_daily_autopilot(
         else:
             # Dry-run mode
             report_items.append({
-                "rank": idx,
+                "rank": active_rank,
                 "score": candidate.get("viral_score"),
                 "tier": candidate.get("tier"),
                 "source_video": src_id,
@@ -1193,6 +1254,9 @@ def run_daily_autopilot(
                 "upload_status": "DRY_RUN_APPROVED",
                 "youtube_video_id": "DRY_RUN",
             })
+            if rendered_count >= target_quota:
+                print(f"[Autopilot] Reached daily target quota of {rendered_count} rendered shorts (dry-run). Stopping queue.")
+                break
 
     # Section 10: SOURCE COMPLETION
     # Mark the single stream processed ONLY if at least one clip was uploaded
@@ -1253,6 +1317,7 @@ def run_daily_autopilot(
         "candidates_sent_to_gemini": gemini_sent_count,
         "tier_a_count": stats.get("tier_a_count", 0),
         "tier_b_count": stats.get("tier_b_count", 0),
+        "approved_count": approved_count,
         "final_selected": final_selected,
         "rendered_count": rendered_count,
         "uploaded_count": effective_uploads,
@@ -1325,6 +1390,12 @@ def main():
         type=int,
         default=5,
         help="Maximum approved Shorts to curate and publish per day (default: 5)",
+    )
+    parser.add_argument(
+        "--max-candidates-to-evaluate",
+        type=int,
+        default=int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "40")),
+        help="Maximum candidate moments to evaluate through quality gates (default: 40)",
     )
     parser.add_argument(
         "--cooldown",
@@ -1409,6 +1480,7 @@ def main():
             gemini_api_key=args.gemini_key,
             source_batch_size=args.source_batch_size,
             max_source_videos=args.max_source_videos,
+            max_candidates_to_evaluate=args.max_candidates_to_evaluate,
         )
         if res.get("status") in ("publish_failed", "error"):
             print(f"[Autopilot] Run finished with failure status: {res.get('status')}")
@@ -1454,6 +1526,7 @@ def main():
             "gemini_api_key": args.gemini_key,
             "source_batch_size": args.source_batch_size,
             "max_source_videos": args.max_source_videos,
+            "max_candidates_to_evaluate": args.max_candidates_to_evaluate,
         },
     )
 

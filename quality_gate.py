@@ -193,6 +193,22 @@ class QualityGate:
                 break
 
         is_passed = (len(reasons) == 0)
+        # Smart title correction: when a promising clip fails only title accuracy
+        if not is_passed and len(reasons) == 1 and f"below required {self.min_title_accuracy:.1f}/10" in reasons[0]:
+            try:
+                from title_generator import correct_title_for_candidate
+                stream_t = candidate.get("source_title", "") or candidate.get("stream_title", "")
+                corrected, candidate = correct_title_for_candidate(
+                    candidate,
+                    stream_title=stream_t,
+                    used_titles=[a.get("title", "") for a in approved_candidates if a.get("title")],
+                )
+                if corrected and float(candidate.get("title_accuracy_score", 0.0)) >= self.min_title_accuracy:
+                    reasons = []
+                    is_passed = True
+            except Exception:
+                pass
+
         if not is_passed:
             status_text = "REJECT"
             production_status = "REJECT"
@@ -225,6 +241,79 @@ class QualityGate:
             "reasons": reasons,
         }
 
+    def attempt_smart_title_correction(
+        self,
+        candidate: Dict[str, Any],
+        approved_candidates: Optional[List[Dict[str, Any]]] = None,
+        stream_title: str = "",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Smart title correction when a promising clip fails only title accuracy.
+
+        Generates a more accurate title grounded in the actual clip content and re-evaluates it.
+        Never fabricates events or misrepresents the creator.
+        """
+        approved_candidates = approved_candidates or []
+        from title_generator import correct_title_for_candidate
+        stream_t = stream_title or candidate.get("source_title", "") or candidate.get("stream_title", "")
+        used_t = [a.get("title", "") for a in approved_candidates if a.get("title")]
+        corrected, updated_cand = correct_title_for_candidate(
+            candidate,
+            stream_title=stream_t,
+            used_titles=used_t,
+        )
+        return corrected, updated_cand
+
+    def adaptive_boundary_recovery(
+        self,
+        candidate: Dict[str, Any],
+        transcript_segments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Adaptive boundary trimming recovery for fixable boundary or opening filler issues."""
+        if not isinstance(candidate, dict):
+            return False, candidate
+
+        start = float(candidate.get("refined_start", candidate.get("clip_start", 0.0)))
+        end = float(candidate.get("refined_end", candidate.get("clip_end", start + 25.0)))
+        dur = end - start
+        changed = False
+
+        # If duration is slightly too short (< 14.0s), expand boundaries if possible
+        if dur < self.min_duration:
+            deficit = self.min_duration - dur + 1.0
+            start = max(0.0, start - (deficit / 2.0))
+            end = end + (deficit / 2.0)
+            changed = True
+
+        # If duration is too long (> 60.0s), trim to 45.0s around center
+        if (end - start) > self.max_duration:
+            mid = (start + end) / 2.0
+            start = max(0.0, mid - 22.5)
+            end = start + 45.0
+            changed = True
+
+        # Check opening filler words
+        transcript_text = str(candidate.get("transcript_text", "")).strip()
+        first_words = [w for w in re.sub(r"[^\w\s]", "", transcript_text.lower()).split()][:6]
+        first_phrase = " ".join(first_words)
+        filler_starters = ["yeah", "um", "uh", "like", "okay", "ok", "alright", "so", "hello", "hi", "anyways", "alright yall"]
+        for f in filler_starters:
+            if first_phrase.startswith(f):
+                start = start + 2.5
+                changed = True
+                break
+
+        if changed:
+            cand_copy = dict(candidate)
+            cand_copy["refined_start"] = round(start, 2)
+            cand_copy["refined_end"] = round(end, 2)
+            cand_copy["clip_start"] = round(start, 2)
+            cand_copy["clip_end"] = round(end, 2)
+            cand_copy["duration"] = round(end - start, 2)
+            cand_copy["_boundary_recovered"] = True
+            return True, cand_copy
+
+        return False, candidate
+
     def validate_candidate(
         self,
         candidate: Dict[str, Any],
@@ -238,8 +327,9 @@ class QualityGate:
         self,
         candidates: List[Dict[str, Any]],
         max_shorts: int = 5,
+        enable_adaptive_recovery: bool = True,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Ranks candidates by score and applies quality gate."""
+        """Ranks candidates by score and applies quality gate with smart recovery."""
         sorted_cands = sorted(
             candidates,
             key=lambda c: (
@@ -265,6 +355,21 @@ class QualityGate:
                 if len(approved) < max_shorts:
                     approved.append(cand_copy)
             else:
+                # If shortfall below target, try adaptive boundary recovery for fixable issues
+                if enable_adaptive_recovery and len(approved) < max_shorts and not cand.get("_recovery_retried"):
+                    cand_retry = dict(cand)
+                    cand_retry["_recovery_retried"] = True
+                    rec_ok, cand_rec = self.adaptive_boundary_recovery(cand_retry)
+                    if rec_ok:
+                        res_rec = self.evaluate_clip(cand_rec, approved)
+                        if res_rec["is_valid"]:
+                            cand_rec["quality_gate_passed"] = True
+                            cand_rec["quality_gate_reasons"] = []
+                            cand_rec["quality_gate_status"] = res_rec["status"]
+                            cand_rec["production_status"] = res_rec["production_status"]
+                            if len(approved) < max_shorts:
+                                approved.append(cand_rec)
+                                continue
                 rejected.append(cand_copy)
 
         return approved, rejected
@@ -284,3 +389,35 @@ class QualityGate:
             max_desktop_ratio=max_desktop_ratio,
             sample_count=sample_count,
         )
+
+
+def evaluate_clip(
+    candidate: Dict[str, Any],
+    approved_candidates: Optional[List[Dict[str, Any]]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Module-level convenience wrapper for QualityGate().evaluate_clip."""
+    gate = QualityGate(**kwargs)
+    return gate.evaluate_clip(candidate, approved_candidates)
+
+
+def attempt_smart_title_correction(
+    candidate: Dict[str, Any],
+    approved_candidates: Optional[List[Dict[str, Any]]] = None,
+    stream_title: str = "",
+    **kwargs: Any,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Module-level convenience wrapper for QualityGate().attempt_smart_title_correction."""
+    gate = QualityGate(**kwargs)
+    return gate.attempt_smart_title_correction(candidate, approved_candidates, stream_title)
+
+
+def adaptive_boundary_recovery(
+    candidate: Dict[str, Any],
+    **kwargs: Any,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Module-level convenience wrapper for QualityGate().adaptive_boundary_recovery."""
+    gate = QualityGate(**kwargs)
+    return gate.adaptive_boundary_recovery(candidate)
+
+

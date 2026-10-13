@@ -1111,14 +1111,17 @@ def evaluate_and_refine_candidates(
     top_k: int = 5,
     max_gemini_evals: Optional[int] = None,
     require_gemini: Optional[bool] = None,
+    max_candidates_limit: Optional[int] = None,
+    min_qualifying_shorts: int = 3,
+    enable_adaptive_recovery: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Evaluates candidate highlight moments with local scoring as primary and optional Gemini verification for top 3.
+    """Evaluates candidate highlight moments iteratively with local scoring as primary and optional Gemini verification for top 3.
 
     Architecture:
-      1. Local scoring (audio peaks, transcript hooks, emotional cues, gameplay activity) evaluates ALL candidates.
-      2. Keep and filter strongest candidates.
-      3. If Gemini is enabled (and not quota-exhausted), send ONLY top 3 candidates for final editorial review.
-      4. If Gemini fails (429, quota, 403, timeout, etc.), immediately fall back to local scores without crashing.
+      1. Local scoring (audio peaks, transcript hooks, emotional cues, gameplay activity) evaluates candidates iteratively.
+      2. If candidates fail only title accuracy, generates smart grounded title corrections.
+      3. Continues evaluating candidates through the candidate pool until qualifying target is met or limit reached.
+      4. If Gemini is enabled (and not quota-exhausted), sends ONLY top 3 strong candidates for final editorial review.
       5. Final Quality Gate selects genuine Shorts.
     """
     channel_prof = load_channel_profile()
@@ -1181,12 +1184,14 @@ def evaluate_and_refine_candidates(
             print(f"  * Candidate #{idx:02d} validation error ({e}). Skipping candidate.")
             continue
 
-    # Enforce strict candidate limit at candidate-selection/evaluation boundary for local scoring and Gemini
-    max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+    # Enforce configurable candidate limit at candidate-selection/evaluation boundary
+    if max_candidates_limit is None:
+        max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+
     if len(valid_candidates) > max_candidates_limit:
-        print(f"[LLM Curator] Enforcing candidate limit: pre-ranking and capping from {len(valid_candidates)} to {max_candidates_limit} at evaluation boundary.")
+        print(f"[LLM Curator] Enforcing candidate limit: prioritizing {len(valid_candidates)} candidates (limit: {max_candidates_limit}).")
         from candidate_discovery import pre_rank_candidates
-        valid_candidates = pre_rank_candidates(valid_candidates, target_count=max_candidates_limit)
+        valid_candidates = pre_rank_candidates(valid_candidates, target_count=max_candidates_limit, order_by_score=True)
 
     total_candidates = len(valid_candidates)
     if not valid_candidates:
@@ -1195,9 +1200,11 @@ def evaluate_and_refine_candidates(
     print(f"\n[LLM Curator] Evaluating {total_candidates} candidate(s) with Primary Local Heuristic Engine "
           f"[Target: Top-{top_k}, Min Score: {normalized_min_score:.1f}/100]...")
 
-    # Step 1: PRIMARY LOCAL SCORING for all valid candidates
+    # Step 1: ITERATIVE LOCAL SCORING for prioritized candidates
     locally_evaluated: List[Dict[str, Any]] = []
     used_batch_titles: List[str] = []
+    qualifying_count = 0
+
     for cand in valid_candidates:
         cand_scored = score_candidate_locally(
             cand=cand,
@@ -1207,9 +1214,38 @@ def evaluate_and_refine_candidates(
             default_hashtags=default_hashtags,
             used_titles=used_batch_titles,
         )
+
+        # Smart title correction check on the fly
+        t_acc = float(cand_scored.get("title_accuracy_score", 8.5))
+        v_score = float(cand_scored.get("viral_score", 0.0))
+        s_score = float(cand_scored.get("standalone_score", 0.0))
+        if v_score >= normalized_min_score and s_score >= 7.0 and cand_scored.get("scroll_stop_worthy") is not False:
+            if t_acc < 8.0:
+                try:
+                    from title_generator import correct_title_for_candidate
+                    corrected, cand_scored = correct_title_for_candidate(
+                        cand_scored,
+                        used_titles=used_batch_titles,
+                    )
+                except Exception:
+                    pass
+
         if cand_scored.get("title") and cand_scored["title"] not in used_batch_titles:
             used_batch_titles.append(cand_scored["title"])
         locally_evaluated.append(cand_scored)
+
+        # Track qualifying candidate count
+        if (
+            float(cand_scored.get("viral_score", 0.0)) >= normalized_min_score
+            and float(cand_scored.get("standalone_score", 0.0)) >= 7.0
+            and float(cand_scored.get("title_accuracy_score", 8.5)) >= 8.0
+            and cand_scored.get("scroll_stop_worthy") is not False
+        ):
+            qualifying_count += 1
+
+        # If we have reached top_k qualifying candidates and evaluated at least min_qualifying_shorts, stop early
+        if qualifying_count >= top_k and len(locally_evaluated) >= min_qualifying_shorts:
+            break
 
     # Sort locally evaluated candidates descending by viral score
     locally_evaluated.sort(key=lambda c: float(c.get("viral_score", 0.0)), reverse=True)
