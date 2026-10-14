@@ -49,6 +49,7 @@ FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
 DEFAULT_HANDLE = "@DrDonutt"
 PROCESSED_FILE = "processed_videos.txt"
 LEGACY_JSON_FILE = "processed_videos.json"
+UPLOADED_CLIPS_FILE = "uploaded_clips.json"
 COOKIE_FILE = "cookies.txt"
 
 # Daily 3-5 Shorts Quota Configuration (Single-Source Architecture)
@@ -122,7 +123,7 @@ def extract_video_id(url_or_id: str) -> Optional[str]:
 
 def load_processed_ids(
     txt_file: str = PROCESSED_FILE,
-    json_file: Optional[str] = LEGACY_JSON_FILE,
+    json_file: Optional[str] = None,
 ) -> Set[str]:
     """Loads recorded processed video IDs from local text log and legacy JSON."""
     processed = set()
@@ -140,10 +141,11 @@ def load_processed_ids(
         except Exception as e:
             print(f"[Autopilot] Warning: Error reading {txt_file}: {e}")
 
-    if json_file and os.path.exists(json_file):
+    effective_json = json_file if json_file is not None else (LEGACY_JSON_FILE if txt_file == PROCESSED_FILE else None)
+    if effective_json and os.path.exists(effective_json):
         try:
             import json
-            with open(json_file, "r", encoding="utf-8") as f:
+            with open(effective_json, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 for vid in data.get("processed_video_ids", []):
                     if vid and isinstance(vid, str):
@@ -158,7 +160,7 @@ def record_processed_id(
     video_id: str,
     title: str = "",
     txt_file: str = PROCESSED_FILE,
-    json_file: Optional[str] = LEGACY_JSON_FILE,
+    json_file: Optional[str] = None,
 ) -> bool:
     """Appends newly processed video ID to processed_videos.txt and syncs JSON.
 
@@ -172,7 +174,8 @@ def record_processed_id(
         return False
 
     video_id = video_id.strip()
-    existing_ids = load_processed_ids(txt_file=txt_file, json_file=json_file)
+    effective_json = json_file if json_file is not None else (LEGACY_JSON_FILE if txt_file == PROCESSED_FILE else None)
+    existing_ids = load_processed_ids(txt_file=txt_file, json_file=effective_json)
     if video_id in existing_ids:
         print(f"[Autopilot] Video ID '{video_id}' is already recorded in {txt_file}. Skipping duplicate insertion.")
         return False
@@ -191,20 +194,130 @@ def record_processed_id(
         print(f"[Autopilot] Error writing to {txt_file}: {e}")
         return False
 
-    if json_file:
+    if effective_json:
         try:
             import json
             state = {
                 "channel_id": DEFAULT_CHANNEL_ID,
-                "processed_video_ids": list(load_processed_ids(txt_file, json_file)),
+                "processed_video_ids": list(load_processed_ids(txt_file, effective_json)),
                 "last_checked": datetime.now(timezone.utc).isoformat(),
             }
-            with open(json_file, "w", encoding="utf-8") as f:
+            with open(effective_json, "w", encoding="utf-8") as f:
                 json.dump(state, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
 
     return True
+
+
+def load_uploaded_clips(filepath: str = UPLOADED_CLIPS_FILE) -> List[Dict[str, Any]]:
+    """Loads recorded per-clip upload records from JSON log."""
+    if not filepath or not os.path.exists(filepath):
+        return []
+    try:
+        import json
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+            elif isinstance(data, dict) and "uploaded_clips" in data:
+                return data["uploaded_clips"]
+    except Exception as e:
+        print(f"[Autopilot] Warning: Error loading {filepath}: {e}")
+    return []
+
+
+def record_uploaded_clip(
+    clip_data: Dict[str, Any],
+    filepath: str = UPLOADED_CLIPS_FILE,
+) -> bool:
+    """Records a genuinely successful Short upload in uploaded_clips.json for reliable deduplication."""
+    if not isinstance(clip_data, dict):
+        return False
+    try:
+        import json
+        clips = load_uploaded_clips(filepath=filepath)
+        yt_id = clip_data.get("youtube_video_id")
+        src_id = clip_data.get("source_video_id")
+        c_start = float(clip_data.get("clip_start", clip_data.get("refined_start", 0.0)))
+
+        for c in clips:
+            if yt_id and yt_id != "UNKNOWN" and c.get("youtube_video_id") == yt_id:
+                return False
+            if src_id and c.get("source_video_id") == src_id:
+                prev_start = float(c.get("clip_start", c.get("refined_start", 0.0)))
+                if abs(c_start - prev_start) < 5.0 and clip_data.get("title") == c.get("title"):
+                    return False
+
+        entry = {
+            "source_video_id": src_id,
+            "clip_start": c_start,
+            "clip_end": float(clip_data.get("clip_end", clip_data.get("refined_end", c_start + 25.0))),
+            "title": clip_data.get("title", ""),
+            "youtube_video_id": yt_id or "UNKNOWN",
+            "uploaded_at": clip_data.get("uploaded_at") or datetime.now(timezone.utc).isoformat(),
+        }
+        clips.append(entry)
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(clips, f, indent=2, ensure_ascii=False)
+        print(f"[Autopilot Deduplication] Recorded uploaded clip '{entry['title']}' for source {src_id} in {filepath}")
+        return True
+    except Exception as e:
+        print(f"[Autopilot] Warning: Error recording uploaded clip to {filepath}: {e}")
+        return False
+
+
+def is_clip_already_uploaded(
+    candidate: Dict[str, Any],
+    uploaded_clips: Optional[List[Dict[str, Any]]] = None,
+    filepath: str = UPLOADED_CLIPS_FILE,
+    min_time_gap_seconds: float = 60.0,
+) -> bool:
+    """Determines whether a candidate moment was already uploaded in a previous run.
+
+    Checks:
+      1. Matching source_video_id and temporal overlap / proximity within min_time_gap_seconds.
+      2. High title similarity (>= 0.85) for the same creator/channel.
+    """
+    if not isinstance(candidate, dict):
+        return False
+    if uploaded_clips is None:
+        uploaded_clips = load_uploaded_clips(filepath=filepath)
+    if not uploaded_clips:
+        return False
+
+    from title_generator import compute_title_similarity
+
+    cand_src = str(candidate.get("source_video_id", "")).strip()
+    cand_start = float(candidate.get("refined_start", candidate.get("clip_start", -999.0)))
+    cand_end = float(candidate.get("refined_end", candidate.get("clip_end", cand_start + 25.0)))
+    cand_title = str(candidate.get("title", "")).strip()
+
+    for up in uploaded_clips:
+        up_src = str(up.get("source_video_id", "")).strip()
+        up_start = float(up.get("clip_start", -999.0))
+        up_end = float(up.get("clip_end", up_start + 25.0))
+        up_title = str(up.get("title", "")).strip()
+
+        # Same source video check
+        if cand_src and up_src and cand_src == up_src:
+            if abs(cand_start - up_start) < min_time_gap_seconds:
+                return True
+            if (cand_start < up_end) and (cand_end > up_start):
+                return True
+
+        # High title similarity check
+        if cand_title and up_title:
+            try:
+                sim = compute_title_similarity(cand_title, up_title)
+                if sim >= 0.85:
+                    return True
+            except Exception:
+                if cand_title.lower() == up_title.lower():
+                    return True
+
+    return False
+
 
 
 # ==============================================================================
@@ -523,6 +636,8 @@ def select_daily_quota_candidates(
     target_uploads: int = DAILY_TARGET_UPLOADS,
     max_uploads: int = DAILY_MAX_UPLOADS,
     min_time_gap_seconds: float = 60.0,
+    uploaded_clips: Optional[List[Dict[str, Any]]] = None,
+    uploaded_clips_file: str = UPLOADED_CLIPS_FILE,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Applies Quality Gates, 60s anti-cannibalization, and Tiered Daily Quota selection.
 
@@ -594,6 +709,11 @@ def select_daily_quota_candidates(
             end_t = float(c.get("refined_end", c.get("clip_end", start_t + 25.0)))
             dur = end_t - start_t
             if dur < 14.0 or dur > 60.0:
+                continue
+
+            # Per-clip deduplication against previously uploaded clips
+            if is_clip_already_uploaded(c, uploaded_clips=uploaded_clips, filepath=uploaded_clips_file, min_time_gap_seconds=min_time_gap_seconds):
+                print(f"[Autopilot Deduplication] Skipping candidate at {start_t:.1f}s ('{c.get('title')}') - already uploaded in previous run.")
                 continue
 
             c_copy = dict(c)
@@ -722,9 +842,15 @@ def fetch_eligible_sources(
     backlog_days: int = 30,
     min_duration: int = 1800,
     state_file: str = PROCESSED_FILE,
+    uploaded_clips_file: str = UPLOADED_CLIPS_FILE,
+    allow_resume_unfinished: bool = True,
 ) -> List[Dict[str, str]]:
-    """Discovers and filters eligible DrDonut streams/videos, excluding already-processed videos."""
+    """Discovers and filters eligible DrDonut streams/videos, excluding already-processed videos.
+
+    Allows unfinished sources (fewer than DAILY_TARGET_UPLOADS uploads) to be resumed when needed.
+    """
     processed_ids = load_processed_ids(txt_file=state_file)
+    uploaded_clips = load_uploaded_clips(filepath=uploaded_clips_file)
     discovery_limit = max(30, backlog_days)
     feed_entries: List[Dict[str, str]] = []
 
@@ -750,7 +876,14 @@ def fetch_eligible_sources(
         if not vid_id:
             continue
         if vid_id in processed_ids:
-            continue
+            if allow_resume_unfinished:
+                prior_uploads = [c for c in uploaded_clips if c.get("source_video_id") == vid_id]
+                if 0 < len(prior_uploads) < DAILY_TARGET_UPLOADS:
+                    print(f"[Autopilot] Source {vid_id} has {len(prior_uploads)} prior upload(s) (< target {DAILY_TARGET_UPLOADS}). Eligible to resume.")
+                else:
+                    continue
+            else:
+                continue
         ready, reason = is_video_ready_for_clipping(
             entry["url"],
             min_duration=min_duration,
@@ -898,6 +1031,7 @@ def run_daily_autopilot(
     privacy: str = "public",
     publish: bool = False,
     state_file: str = PROCESSED_FILE,
+    uploaded_clips_file: str = UPLOADED_CLIPS_FILE,
     downloads_dir: str = "downloads",
     output_dir: str = "output",
     keep_output: bool = False,
@@ -972,6 +1106,7 @@ def run_daily_autopilot(
             backlog_days=backlog_days,
             min_duration=min_duration,
             state_file=state_file,
+            uploaded_clips_file=uploaded_clips_file,
         )
 
     if not eligible_sources:
@@ -1063,6 +1198,7 @@ def run_daily_autopilot(
         min_uploads=DAILY_MIN_UPLOADS,
         target_uploads=DAILY_TARGET_UPLOADS,
         max_uploads=DAILY_MAX_UPLOADS,
+        uploaded_clips_file=uploaded_clips_file,
     )
 
     if len(final_selected) < DAILY_MIN_UPLOADS:
@@ -1204,6 +1340,13 @@ def run_daily_autopilot(
 
                     published_shorts.append(pub_res)
                     uploaded_count += 1
+                    record_uploaded_clip({
+                        "source_video_id": src_id,
+                        "clip_start": float(candidate.get("refined_start", candidate.get("clip_start", 0.0))),
+                        "clip_end": float(candidate.get("refined_end", candidate.get("clip_end", 0.0))),
+                        "title": meta.get("title", candidate.get("title", "")),
+                        "youtube_video_id": pub_video_id,
+                    }, filepath=uploaded_clips_file)
                     report_items.append({
                         "rank": active_rank,
                         "score": candidate.get("viral_score"),
@@ -1259,10 +1402,21 @@ def run_daily_autopilot(
                 break
 
     # Section 10: SOURCE COMPLETION
-    # Mark the single stream processed ONLY if at least one clip was uploaded
+    # Only record genuinely completed sources (target quota met, or candidate pool exhausted)
     if publish:
-        if published_shorts:
+        is_completed = (
+            uploaded_count >= target_quota
+            or (uploaded_count >= DAILY_MIN_UPLOADS and not backup_pool and not candidate_queue)
+        )
+        if is_completed:
             record_processed_id(src_id, title=src_title, txt_file=state_file)
+            print(f"[Autopilot] Source '{src_id}' completed with {uploaded_count} uploads. Recorded in {state_file}.")
+            try:
+                sync_channel_learning_loop()
+            except Exception as e:
+                print(f"[Autopilot] Notice: Feedback learning loop update skipped: {e}")
+        elif uploaded_count > 0:
+            print(f"[Autopilot] Source '{src_id}' produced {uploaded_count}/{target_quota} uploads (unfinished). State file not finalized so source can be resumed.")
             try:
                 sync_channel_learning_loop()
             except Exception as e:
@@ -1442,6 +1596,12 @@ def main():
         help=f"Path to processed videos log file (default: {PROCESSED_FILE})",
     )
     parser.add_argument(
+        "--uploaded-clips-file",
+        type=str,
+        default=UPLOADED_CLIPS_FILE,
+        help=f"Path to uploaded clips registry (default: {UPLOADED_CLIPS_FILE})",
+    )
+    parser.add_argument(
         "--source-batch-size",
         type=int,
         default=SOURCE_BATCH_SIZE,
@@ -1476,6 +1636,7 @@ def main():
             privacy=args.privacy,
             publish=args.publish,
             state_file=args.state_file,
+            uploaded_clips_file=args.uploaded_clips_file,
             keep_output=args.keep_output,
             gemini_api_key=args.gemini_key,
             source_batch_size=args.source_batch_size,
@@ -1522,6 +1683,7 @@ def main():
             "privacy": args.privacy,
             "publish": args.publish,
             "state_file": args.state_file,
+            "uploaded_clips_file": args.uploaded_clips_file,
             "keep_output": args.keep_output,
             "gemini_api_key": args.gemini_key,
             "source_batch_size": args.source_batch_size,

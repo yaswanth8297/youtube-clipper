@@ -1043,7 +1043,7 @@ def probe_candidate_transcripts(
 
 def pre_rank_candidates(
     candidates: List[Dict[str, Any]],
-    target_count: int = 3,
+    target_count: int = 40,
     min_separation_seconds: float = 30.0,
     verbose: bool = True,
     transcript_segments: Optional[List[Dict[str, Any]]] = None,

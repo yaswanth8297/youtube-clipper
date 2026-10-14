@@ -86,7 +86,11 @@ def sync_channel_learning_loop(
             res = ydl.extract_info(channel_url, download=False)
             entries = (res.get("entries") or []) if res else []
     except Exception as e:
-        print(f"[LearningLoop] Error querying channel feed: {e}")
+        err_msg = str(e).lower()
+        if "sign in to confirm" in err_msg or "bot" in err_msg or "429" in err_msg:
+            print(f"[LearningLoop] Notice: YouTube metadata query blocked by bot challenge or rate limit. Preserving learning database without modification.")
+        else:
+            print(f"[LearningLoop] Warning: Error querying channel feed: {e}. Preserving learning database.")
         return db
 
     now_utc = datetime.now(timezone.utc)
@@ -99,10 +103,11 @@ def sync_channel_learning_loop(
 
     detail_ydl_opts = {
         "quiet": True,
+        "no_warnings": True,
         "skip_download": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios"],
+                "player_client": ["android", "ios", "mweb", "web"],
             }
         },
     }
@@ -114,31 +119,57 @@ def sync_channel_learning_loop(
         if not vid_id:
             continue
 
-        title = entry.get("title") or ""
-        upload_date = entry.get("upload_date") or ""
-        raw_views = entry.get("view_count") or 0
+        existing = db["tracked_videos"].get(vid_id, {})
+        first_seen = existing.get("first_seen_utc") or now_utc.isoformat()
+
+        title = entry.get("title") or existing.get("title") or ""
+        upload_date = entry.get("upload_date") or existing.get("upload_date") or ""
+        raw_views = entry.get("view_count")
         raw_likes = entry.get("like_count")
         raw_comments = entry.get("comment_count")
         duration = entry.get("duration")
 
         # Fetch detailed metrics if views or duration were omitted in flat query
+        detail = None
         try:
             with yt_dlp.YoutubeDL(detail_ydl_opts) as ydl:
                 detail = ydl.extract_info(f"https://www.youtube.com/shorts/{vid_id}", download=False)
-                if detail:
-                    raw_views = detail.get("view_count") if detail.get("view_count") is not None else raw_views
-                    raw_likes = detail.get("like_count") if detail.get("like_count") is not None else raw_likes
-                    raw_comments = detail.get("comment_count") if detail.get("comment_count") is not None else raw_comments
-                    duration = detail.get("duration") if detail.get("duration") is not None else duration
-                    if not upload_date and detail.get("upload_date"):
-                        upload_date = detail.get("upload_date")
-        except Exception:
-            pass  # Keep flat metrics if detailed query encounters temporary warning
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "sign in to confirm" in err_msg or "bot" in err_msg or "429" in err_msg:
+                print(f"[LearningLoop] Notice: yt-dlp bot challenge on video '{vid_id}'. Retaining existing verified metrics.")
+            # Do not fail; retain existing metrics
 
-        existing = db["tracked_videos"].get(vid_id, {})
-        first_seen = existing.get("first_seen_utc")
-        if not first_seen:
-            first_seen = now_utc.isoformat()
+        if detail and isinstance(detail, dict):
+            if detail.get("view_count") is not None:
+                raw_views = detail.get("view_count")
+            if detail.get("like_count") is not None:
+                raw_likes = detail.get("like_count")
+            if detail.get("comment_count") is not None:
+                raw_comments = detail.get("comment_count")
+            if detail.get("duration") is not None:
+                duration = detail.get("duration")
+            if detail.get("upload_date"):
+                upload_date = detail.get("upload_date")
+
+        # Critical: If detail extraction failed or was omitted, preserve verified existing metrics
+        if raw_views is None and existing.get("views") is not None:
+            raw_views = existing.get("views")
+        if raw_likes is None and existing.get("likes") is not None:
+            raw_likes = existing.get("likes")
+        if raw_comments is None and existing.get("comments") is not None:
+            raw_comments = existing.get("comments")
+        if duration is None and existing.get("duration") is not None:
+            duration = existing.get("duration")
+        if not upload_date and existing.get("upload_date"):
+            upload_date = existing.get("upload_date")
+
+        # Skip recording if metadata is completely unavailable on a new video
+        if raw_views is None and not existing:
+            print(f"[LearningLoop] Notice: Metadata completely unavailable for video '{vid_id}'. Skipping record to prevent misleading data.")
+            continue
+
+        raw_views = raw_views or 0
 
         # Compute age in hours
         upload_dt = None
@@ -148,12 +179,17 @@ def sync_channel_learning_loop(
             except Exception:
                 pass
 
-        age_hours = (now_utc - upload_dt).total_seconds() / 3600.0 if upload_dt else 24.0
+        if upload_dt:
+            age_hours = max(0.1, (now_utc - upload_dt).total_seconds() / 3600.0)
+            velocity_vph = raw_views / age_hours
+            is_fast_starter = (raw_views >= 1000 and age_hours <= 12.0) or (velocity_vph >= 150.0) or existing.get("is_fast_starter", False)
+        else:
+            age_hours = existing.get("age_hours", 24.0)
+            velocity_vph = existing.get("views_per_hour", 0.0)
+            is_fast_starter = existing.get("is_fast_starter", False)
 
         # Milestone checking
-        prev_views = existing.get("views", 0)
-        milestones = existing.get("milestones_reached", [])
-
+        milestones = list(existing.get("milestones_reached", []))
         for threshold in [1000, 5000, 10000, 25000, 50000]:
             tag = f"{threshold // 1000}k"
             if raw_views >= threshold and tag not in milestones:
@@ -161,13 +197,9 @@ def sync_channel_learning_loop(
                 new_milestones.append({"id": vid_id, "title": title, "milestone": tag, "views": raw_views})
                 print(f"[LearningLoop] MILESTONE REACHED: '{title}' hit {tag.upper()} ({raw_views} views)!")
 
-        # Velocity tracking (views per hour in first 5-12 hours)
-        velocity_vph = raw_views / max(1.0, age_hours)
-        is_fast_starter = (raw_views >= 1000 and age_hours <= 12.0) or (velocity_vph >= 150.0)
-
         # Engagement metrics
-        like_ratio = round((raw_likes / raw_views * 100), 2) if (raw_likes is not None and raw_views > 0) else None
-        engagement_rate = round(((raw_likes or 0) + (raw_comments or 0)) / raw_views * 100, 2) if (raw_views > 0 and raw_likes is not None) else None
+        like_ratio = round((raw_likes / raw_views * 100), 2) if (raw_likes is not None and raw_views > 0) else existing.get("like_ratio_pct")
+        engagement_rate = round(((raw_likes or 0) + (raw_comments or 0)) / raw_views * 100, 2) if (raw_views > 0 and raw_likes is not None) else existing.get("engagement_rate_pct")
 
         db["tracked_videos"][vid_id] = {
             "title": title,
@@ -201,23 +233,27 @@ def sync_channel_learning_loop(
             else:
                 db["feature_correlations"]["optimal_duration_range"] = "25-45s"
 
-    save_learning_db(db)
+    if updated_count > 0:
+        save_learning_db(db)
 
-    # Sync verified velocity and upload stats into channel_profile.json
-    fast_starters = [
-        vid_data for vid_data in db["tracked_videos"].values()
-        if vid_data.get("is_fast_starter")
-    ]
-    profile["total_uploads_analyzed"] = len(db["tracked_videos"])
-    profile["benchmarks"]["fast_velocity_count"] = len(fast_starters)
-    over_1k = [v for v in db["tracked_videos"].values() if (v.get("views") or 0) >= 1000]
-    profile["videos_over_1k"] = len(over_1k)
-    save_channel_profile(profile)
+        # Sync verified velocity and upload stats into channel_profile.json
+        fast_starters = [
+            vid_data for vid_data in db["tracked_videos"].values()
+            if vid_data.get("is_fast_starter")
+        ]
+        profile["total_uploads_analyzed"] = len(db["tracked_videos"])
+        profile["benchmarks"]["fast_velocity_count"] = len(fast_starters)
+        over_1k = [v for v in db["tracked_videos"].values() if (v.get("views") or 0) >= 1000]
+        profile["videos_over_1k"] = len(over_1k)
+        save_channel_profile(profile)
 
-    if fast_starters:
-        print(f"[LearningLoop] Identified {len(fast_starters)} fast-velocity video(s) on channel. Reinforced channel profile.")
+        if fast_starters:
+            print(f"[LearningLoop] Identified {len(fast_starters)} fast-velocity video(s) on channel. Reinforced channel profile.")
 
-    print(f"[LearningLoop] Successfully synced {updated_count} uploads. {len(new_milestones)} new milestone event(s) recorded.\n")
+        print(f"[LearningLoop] Successfully synced {updated_count} uploads. {len(new_milestones)} new milestone event(s) recorded.\n")
+    else:
+        print(f"[LearningLoop] Notice: 0 videos had fresh metadata available. Retaining existing database and channel profile.\n")
+
     return db
 
 

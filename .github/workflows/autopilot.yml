@@ -107,7 +107,7 @@ jobs:
           echo "GEMINI_ENABLED=${{ vars.GEMINI_ENABLED || 'false' }}" >> .env
           echo "GEMINI_MAX_PER_RUN=${{ vars.GEMINI_MAX_PER_RUN || '3' }}" >> .env
           echo "GEMINI_MAX_DAILY_EVALUATIONS=${{ vars.GEMINI_MAX_DAILY_EVALUATIONS || '3' }}" >> .env
-          echo "MAX_CANDIDATES_TO_EVALUATE=${{ vars.MAX_CANDIDATES_TO_EVALUATE || '3' }}" >> .env
+          echo "MAX_CANDIDATES_TO_EVALUATE=${{ vars.MAX_CANDIDATES_TO_EVALUATE || '40' }}" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
           echo "$TOKEN_DATA" > token.json
           echo "$COOKIES_DATA" > cookies.txt
@@ -152,7 +152,7 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
-          MAX_CANDIDATES_TO_EVALUATE: ${{ vars.MAX_CANDIDATES_TO_EVALUATE || '3' }}
+          MAX_CANDIDATES_TO_EVALUATE: ${{ vars.MAX_CANDIDATES_TO_EVALUATE || '40' }}
         run: |
           echo "=== Python version ==="
           python --version

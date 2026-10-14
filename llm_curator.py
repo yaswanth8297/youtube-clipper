@@ -1186,7 +1186,7 @@ def evaluate_and_refine_candidates(
 
     # Enforce configurable candidate limit at candidate-selection/evaluation boundary
     if max_candidates_limit is None:
-        max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+        max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "40"))
 
     if len(valid_candidates) > max_candidates_limit:
         print(f"[LLM Curator] Enforcing candidate limit: prioritizing {len(valid_candidates)} candidates (limit: {max_candidates_limit}).")

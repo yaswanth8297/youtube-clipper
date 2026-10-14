@@ -221,6 +221,15 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
     from the eligible candidate pool so the pipeline continues to achieve target quota.
     """
 
+    def setUp(self):
+        import tempfile
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
+        self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
     def _make_candidate(self, cid: str, start: float, score: float, title: str) -> dict:
         return {
             "source_video_id": "test_stream",
@@ -270,13 +279,14 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
             "short_4.mp4",
         ]
 
-        res = run_daily_autopilot(publish=False, max_shorts=3)
+        res = run_daily_autopilot(publish=False, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
 
         # 1 failed, 3 rendered successfully by pulling candidate 4 from backup
         self.assertEqual(res["failed_count"], 1)
         self.assertEqual(res["rendered_count"], 3)
         self.assertEqual(res["status"], "success")
 
+    @patch("daily_autopilot.sync_channel_learning_loop")
     @patch("daily_autopilot.fetch_eligible_sources")
     @patch("daily_autopilot.run_pipeline")
     @patch("daily_autopilot.render_curated_short")
@@ -284,7 +294,7 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
     @patch("publisher.YouTubePublisher")
     @patch("daily_autopilot.record_processed_id")
     def test_upload_failure_fails_over_to_backup_candidate(
-        self, mock_record, mock_pub_cls, mock_guard, mock_render, mock_pipeline, mock_fetch
+        self, mock_record, mock_pub_cls, mock_guard, mock_render, mock_pipeline, mock_fetch, mock_sync
     ):
         """When upload fails for candidate #1, pipeline fails over to candidate #4
 
@@ -316,7 +326,7 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
             {"video_id": "yt_4", "upload_status": "uploaded", "url": "https://youtu.be/yt_4"},
         ]
 
-        res = run_daily_autopilot(publish=True, max_shorts=3, upload_cooldown=0)
+        res = run_daily_autopilot(publish=True, max_shorts=3, upload_cooldown=0, state_file=self.state_file, uploaded_clips_file=self.clips_file)
 
         self.assertEqual(res["failed_count"], 1)
         self.assertEqual(res["uploaded_count"], 3)
@@ -324,13 +334,15 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
         self.assertEqual(res["status"], "success")
         mock_record.assert_called_once_with("src1", title="Stream", txt_file=unittest.mock.ANY)
 
+    @patch("daily_autopilot.sync_channel_learning_loop")
     @patch("daily_autopilot.fetch_eligible_sources")
     @patch("daily_autopilot.run_pipeline")
     @patch("daily_autopilot.render_curated_short")
     @patch("daily_autopilot.assert_publishing_guarded")
     @patch("publisher.YouTubePublisher")
+    @patch("daily_autopilot.record_processed_id")
     def test_unverified_upload_never_counts_toward_minimum(
-        self, mock_pub_cls, mock_guard, mock_render, mock_pipeline, mock_fetch
+        self, mock_record, mock_pub_cls, mock_guard, mock_render, mock_pipeline, mock_fetch, mock_sync
     ):
         """If YouTube API returns upload_status='failed' or missing video_id,
 
@@ -360,7 +372,7 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
             {"video_id": "yt_4", "upload_status": "uploaded"},
         ]
 
-        res = run_daily_autopilot(publish=True, max_shorts=3, upload_cooldown=0)
+        res = run_daily_autopilot(publish=True, max_shorts=3, upload_cooldown=0, state_file=self.state_file, uploaded_clips_file=self.clips_file)
 
         # Candidate 1 failed verification, Candidate 4 was pulled to achieve 3
         self.assertEqual(res["failed_count"], 1)
@@ -470,5 +482,273 @@ class TestHonestShortfallReporting(unittest.TestCase):
             mock_record.assert_not_called()
 
 
+class TestAutopilotProductionFixes(unittest.TestCase):
+    """Regression tests for production issues:
+    1. Candidate evaluation limit override consistency (default 40, env var, CLI).
+    2. Processed-source state tracking: unfinished sources eligible to resume,
+       reliable per-clip deduplication across runs, and only recording completed sources.
+    3. Resilient YouTube metadata handling for learning loop under bot detection challenges.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
+        self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    # --- Issue 1: Candidate Evaluation Limit Override ---
+
+    def test_candidate_eval_limit_defaults_to_40(self):
+        """When MAX_CANDIDATES_TO_EVALUATE is unset, default limit is 40 across the pipeline."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAX_CANDIDATES_TO_EVALUATE", None)
+            from candidate_discovery import pre_rank_candidates
+            import inspect
+            sig = inspect.signature(pre_rank_candidates)
+            self.assertEqual(sig.parameters["target_count"].default, 40)
+
+            with patch("candidate_discovery.pre_rank_candidates", wraps=pre_rank_candidates) as mock_prerank:
+                cands = [{"clip_start": i * 30.0, "clip_end": i * 30.0 + 25.0} for i in range(50)]
+                evaluate_and_refine_candidates(transcript_segments=[], candidates=cands, min_score=50.0)
+                mock_prerank.assert_called_once()
+                self.assertEqual(mock_prerank.call_args[1]["target_count"], 40)
+
+    def test_candidate_eval_limit_env_var_override_respected(self):
+        """When MAX_CANDIDATES_TO_EVALUATE is set to 3 or 25, that limit is strictly respected."""
+        from llm_curator import evaluate_and_refine_candidates
+        cands = [{"clip_start": i * 30.0, "clip_end": i * 30.0 + 25.0} for i in range(30)]
+
+        with patch.dict(os.environ, {"MAX_CANDIDATES_TO_EVALUATE": "3"}):
+            with patch("candidate_discovery.pre_rank_candidates") as mock_prerank:
+                mock_prerank.return_value = cands[:3]
+                evaluate_and_refine_candidates(transcript_segments=[], candidates=cands, min_score=50.0)
+                self.assertEqual(mock_prerank.call_args[1]["target_count"], 3)
+
+        with patch.dict(os.environ, {"MAX_CANDIDATES_TO_EVALUATE": "25"}):
+            with patch("candidate_discovery.pre_rank_candidates") as mock_prerank_25:
+                mock_prerank_25.return_value = cands[:25]
+                evaluate_and_refine_candidates(transcript_segments=[], candidates=cands, min_score=50.0)
+                self.assertEqual(mock_prerank_25.call_args[1]["target_count"], 25)
+
+    # --- Issue 2: Processed-Source State & Per-Clip Deduplication ---
+
+    def test_single_upload_leaves_source_unfinished_and_not_in_processed_file(self):
+        """If a run uploads only 1 Short (< daily target quota 5), the source is marked unfinished
+
+        and is NOT recorded in processed_videos.txt as completed.
+        """
+        from daily_autopilot import run_daily_autopilot, load_processed_ids, load_uploaded_clips
+
+        mock_source = [{"video_id": "stream_partial", "url": "https://youtu.be/stream_partial", "title": "Partial Stream"}]
+        cands = [
+            {
+                "source_video_id": "stream_partial",
+                "source_url": "https://youtu.be/stream_partial",
+                "source_title": "Partial Stream",
+                "clip_start": 100.0,
+                "clip_end": 125.0,
+                "refined_start": 100.0,
+                "refined_end": 125.0,
+                "duration": 25.0,
+                "viral_score": 90.0,
+                "standalone_score": 8.5,
+                "title": "Only One Strong Moment 🔥",
+                "title_accuracy_score": 9.0,
+                "scroll_stop_worthy": True,
+                "tier": "TIER_A",
+            }
+        ]
+
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {
+                    "candidates": cands,
+                    "curated_candidates": cands,
+                    "metadata": {"duration": 3600.0},
+                    "timings": {},
+                }
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.upload_short.return_value = {
+                                "video_id": "yt_short_1",
+                                "upload_status": "uploaded",
+                                "url": "https://youtu.be/yt_short_1",
+                            }
+
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(
+                                    publish=True,
+                                    max_shorts=5,
+                                    state_file=self.state_file,
+                                    uploaded_clips_file=self.clips_file,
+                                    upload_cooldown=0,
+                                )
+
+                                self.assertEqual(res["uploaded_count"], 1)
+                            # The 1 upload was recorded in uploaded_clips.json
+                            recorded_clips = load_uploaded_clips(self.clips_file)
+                            self.assertEqual(len(recorded_clips), 1)
+                            self.assertEqual(recorded_clips[0]["youtube_video_id"], "yt_short_1")
+
+                            # BUT the source is unfinished (< 5), so it must NOT be in processed_videos.txt!
+                            completed_ids = load_processed_ids(txt_file=self.state_file)
+                            self.assertNotIn("stream_partial", completed_ids)
+
+    def test_unfinished_source_can_be_resumed_and_prevents_duplicate_clips(self):
+        """When an unfinished source is resumed, already-uploaded clips are discarded
+
+        by is_clip_already_uploaded, and new distinct moments are selected.
+        """
+        from daily_autopilot import (
+            fetch_eligible_sources,
+            select_daily_quota_candidates,
+            record_uploaded_clip,
+            load_uploaded_clips,
+            is_clip_already_uploaded,
+        )
+
+        src_id = "stream_resumed"
+        # Seed previously uploaded clip at 100s
+        record_uploaded_clip(
+            {
+                "source_video_id": src_id,
+                "clip_start": 100.0,
+                "clip_end": 125.0,
+                "title": "Previously Uploaded Clip 1 🔥",
+                "youtube_video_id": "yt_prior_1",
+            },
+            filepath=self.clips_file,
+        )
+
+        # 1. Verify fetch_eligible_sources allows unfinished source to resume
+        with patch("daily_autopilot.fetch_channel_streams_via_ytdlp") as mock_streams:
+            mock_streams.return_value = [{"video_id": src_id, "url": f"https://youtu.be/{src_id}", "title": "Stream"}]
+            with patch("daily_autopilot.is_video_ready_for_clipping", return_value=(True, "Ready")):
+                eligible = fetch_eligible_sources(
+                    state_file=self.state_file,
+                    uploaded_clips_file=self.clips_file,
+                    allow_resume_unfinished=True,
+                )
+                self.assertEqual(len(eligible), 1)
+                self.assertEqual(eligible[0]["video_id"], src_id)
+
+        # 2. Verify candidate selection discards duplicate moment and selects new moment
+        candidates = [
+            # Candidate 1: overlaps with prior clip (clip_start 100.0) -> duplicate!
+            {
+                "source_video_id": src_id,
+                "clip_start": 105.0,
+                "clip_end": 130.0,
+                "refined_start": 105.0,
+                "refined_end": 130.0,
+                "viral_score": 92.0,
+                "standalone_score": 8.5,
+                "title_accuracy_score": 9.0,
+                "title": "Duplicate Clip Attempt 🔥",
+                "scroll_stop_worthy": True,
+            },
+            # Candidate 2: distinct new moment at 400.0 -> valid new clip!
+            {
+                "source_video_id": src_id,
+                "clip_start": 400.0,
+                "clip_end": 425.0,
+                "refined_start": 400.0,
+                "refined_end": 425.0,
+                "viral_score": 88.0,
+                "standalone_score": 8.5,
+                "title_accuracy_score": 9.0,
+                "title": "Fresh New Clutch Play ⚡",
+                "scroll_stop_worthy": True,
+            },
+        ]
+
+        selected, stats = select_daily_quota_candidates(
+            candidates=candidates,
+            uploaded_clips_file=self.clips_file,
+            min_time_gap_seconds=60.0,
+        )
+
+        # Candidate 1 must be discarded as already uploaded; only Candidate 2 selected!
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["title"], "Fresh New Clutch Play ⚡")
+
+    # --- Issue 3: YouTube Metadata Handling Under Bot Detection ---
+
+    def test_learning_loop_bot_challenge_preserves_database(self):
+        """When yt-dlp raises a bot challenge ('Sign in to confirm you're not a bot'),
+
+        sync_channel_learning_loop handles it without crashing and does not corrupt existing data.
+        """
+        from feedback_loop import sync_channel_learning_loop, load_learning_db
+
+        with patch("yt_dlp.YoutubeDL") as mock_ydl:
+            mock_inst = MagicMock()
+            mock_inst.extract_info.side_effect = RuntimeError("Sign in to confirm you’re not a bot")
+            mock_ydl.return_value.__enter__.return_value = mock_inst
+
+            # Should return cleanly without throwing and preserve database
+            db = sync_channel_learning_loop()
+            self.assertIsNotNone(db)
+            self.assertIn("tracked_videos", db)
+
+    def test_learning_loop_retains_existing_metrics_when_detailed_query_fails(self):
+        """When flat query returns entries but detailed query fails due to bot check,
+
+        existing verified views, likes, and duration are preserved, NOT overwritten with null/0.
+        """
+        from feedback_loop import sync_channel_learning_loop
+
+        existing_db = {
+            "channel": "@dr.donut_clipzzz",
+            "last_sync": None,
+            "tracked_videos": {
+                "vid_existing": {
+                    "title": "Great Play #Shorts",
+                    "views": 5200,
+                    "likes": 120,
+                    "comments": 15,
+                    "duration": 30,
+                    "upload_date": "20261001",
+                    "first_seen_utc": "2026-10-01T12:00:00Z",
+                    "last_checked_utc": "2026-10-01T12:00:00Z",
+                    "age_hours": 24.0,
+                    "views_per_hour": 216.0,
+                    "like_ratio_pct": 2.3,
+                    "engagement_rate_pct": 2.6,
+                    "is_fast_starter": True,
+                    "milestones_reached": ["1k", "5k"],
+                }
+            },
+            "velocity_insights": {"fast_performers_5h": [], "moderate_performers": [], "slow_performers": []},
+            "feature_correlations": {"optimal_duration_range": "20-35s", "top_hook_patterns": [], "top_emotional_categories": []},
+        }
+
+        with patch("feedback_loop.load_learning_db", return_value=existing_db):
+            with patch("feedback_loop.save_learning_db") as mock_save:
+                with patch("feedback_loop.save_channel_profile") as mock_save_prof:
+                    with patch("yt_dlp.YoutubeDL") as mock_ydl:
+                        mock_inst = MagicMock()
+                        mock_inst.extract_info.side_effect = [
+                            {"entries": [{"id": "vid_existing", "title": "Great Play #Shorts"}]},
+                            RuntimeError("Sign in to confirm you're not a bot"),
+                        ]
+                        mock_ydl.return_value.__enter__.return_value = mock_inst
+
+                        res = sync_channel_learning_loop()
+                        vid_data = res["tracked_videos"]["vid_existing"]
+
+                        self.assertEqual(vid_data["views"], 5200)
+                        self.assertEqual(vid_data["likes"], 120)
+                        self.assertEqual(vid_data["duration"], 30)
+                        self.assertTrue(vid_data["is_fast_starter"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
