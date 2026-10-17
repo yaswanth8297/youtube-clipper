@@ -1,5 +1,24 @@
 import os
 from typing import List, Optional
+
+# PyAV compatibility: PyAV 19.0.1+ removed metadata_errors parameter from av.open()
+try:
+    import av
+    _orig_av_open = av.open
+
+    def _safe_av_open(*args, **kwargs):
+        try:
+            return _orig_av_open(*args, **kwargs)
+        except TypeError as e:
+            if "metadata_errors" in str(e) and "metadata_errors" in kwargs:
+                kwargs.pop("metadata_errors", None)
+                return _orig_av_open(*args, **kwargs)
+            raise
+
+    av.open = _safe_av_open
+except Exception:
+    pass
+
 from faster_whisper import WhisperModel
 
 

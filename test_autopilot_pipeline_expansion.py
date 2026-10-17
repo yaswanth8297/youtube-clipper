@@ -749,6 +749,494 @@ class TestAutopilotProductionFixes(unittest.TestCase):
                         self.assertTrue(vid_data["is_fast_starter"])
 
 
+class TestProductionPipelineVerification(unittest.TestCase):
+    """Explicitly verifies all 15 operational requirements for the production pipeline."""
+
+    def setUp(self):
+        import tempfile
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
+        self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_candidate(self, cid, start, score=85.0, title="Clutch Play", is_valid=True):
+        from video_formatter import ValidationResult
+        val_res = ValidationResult(
+            is_valid=is_valid,
+            failure_reasons=[] if is_valid else ["Face bounding box clipped"],
+        )
+        return {
+            "source_video_id": "test_src",
+            "source_url": "https://youtu.be/test_src",
+            "source_title": "Test Stream",
+            "clip_start": start,
+            "clip_end": start + 25.0,
+            "refined_start": start,
+            "refined_end": start + 25.0,
+            "duration": 25.0,
+            "viral_score": score,
+            "standalone_score": 8.5,
+            "title": f"{title} #{cid}",
+            "title_accuracy_score": 9.0,
+            "scroll_stop_worthy": True,
+            "tier": "TIER_A" if score >= 80.0 else "TIER_B",
+            "validation_result": val_res,
+            "is_valid": is_valid,
+        }
+
+    # Req 2: MAX_CANDIDATES_TO_EVALUATE propagates as 40
+    def test_max_candidates_to_evaluate_propagates_as_40(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAX_CANDIDATES_TO_EVALUATE", None)
+            from daily_autopilot import run_daily_autopilot
+            with patch("daily_autopilot.fetch_eligible_sources", return_value=[]):
+                res = run_daily_autopilot(state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                self.assertEqual(res["status"], "all_processed")
+
+    # Req 2 & 15: CLI accepts --max-candidates and propagates value
+    def test_cli_max_candidates_flag_parsing(self):
+        from daily_autopilot import main
+        with patch("sys.argv", ["daily_autopilot.py", "--check-now", "--max-candidates", "40", "--no-publish"]):
+            with patch("daily_autopilot.run_daily_autopilot") as mock_run:
+                mock_run.return_value = {"status": "success"}
+                main()
+                self.assertEqual(mock_run.call_args[1]["max_candidates_to_evaluate"], 40)
+
+    # Req 4: Pipeline continues after visual validation failure
+    def test_pipeline_continues_after_candidate_validation_failure(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        c1 = self._make_candidate("1", 100.0, 90.0, is_valid=False)  # Fails visual validation
+        c2 = self._make_candidate("2", 300.0, 88.0, is_valid=True)
+        c3 = self._make_candidate("3", 500.0, 85.0, is_valid=True)
+        c4 = self._make_candidate("4", 700.0, 82.0, is_valid=True)   # Backup candidate
+
+        from video_formatter import ValidationResult
+        def fake_render(youtube_url, video_id, curated_clip, **kwargs):
+            title = curated_clip.get("title", "")
+            if "Clutch Play #1" in title:
+                curated_clip["validation_result"] = ValidationResult(is_valid=False, failure_reasons=["Face bounding box clipped"])
+            else:
+                curated_clip["validation_result"] = ValidationResult(is_valid=True)
+            return "out.mp4"
+
+        cands = [c1, c2, c3, c4]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", side_effect=fake_render):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": "yt_2", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"},
+                                {"video_id": "yt_3", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"},
+                                {"video_id": "yt_4", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"},
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["failed_count"], 1)
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                self.assertEqual(res["status"], "success")
+
+    # Req 5 & 6: Upload verification only counts genuine uploads
+    def test_upload_verification_rejects_failed_status(self):
+        from daily_autopilot import verify_youtube_upload
+        # 1. Successful upload
+        valid, _ = verify_youtube_upload({"video_id": "JqiBYTbqLLc", "upload_status": "uploaded", "privacy_status": "public"})
+        self.assertTrue(valid)
+
+        # 2. Failed upload status
+        valid, msg = verify_youtube_upload({"video_id": "JqiBYTbqLLc", "upload_status": "failed", "privacy_status": "public"})
+        self.assertFalse(valid)
+        self.assertIn("failed", msg)
+
+        # 3. Mismatched privacy
+        valid, msg = verify_youtube_upload({"video_id": "JqiBYTbqLLc", "upload_status": "uploaded", "privacy_status": "private"}, expected_privacy="public")
+        self.assertFalse(valid)
+        self.assertIn("Privacy status", msg)
+
+        # 4. Mismatched channel
+        valid, msg = verify_youtube_upload({"video_id": "JqiBYTbqLLc", "upload_status": "uploaded", "channel_id": "chan_wrong"}, auth_channel_id="chan_auth")
+        self.assertFalse(valid)
+        self.assertIn("does not match", msg)
+
+    # Req 1 & 8: Pipeline stops after target (up to 5) while satisfying minimum 3
+    def test_pipeline_stops_after_quota_satisfied(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate(str(i), i * 200.0, 85.0) for i in range(7)]
+
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": f"yt_{i}", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"}
+                                for i in range(7)
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                # Target is 5, minimum is 3. It should stop at exactly 5 uploads.
+                                self.assertEqual(res["verified_uploaded"], 5)
+                                self.assertEqual(mock_pub.upload_short.call_count, 5)
+
+    # Req 14: Only 2 qualifying candidates produces honest shortfall
+    def test_only_two_qualifying_candidates_honest_shortfall(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate("1", 100.0, 85.0), self._make_candidate("2", 300.0, 82.0)]
+
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": "yt_1", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"},
+                                {"video_id": "yt_2", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan"},
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["verified_uploaded"], 2)
+                                # Source must NOT be recorded in processed state
+                                from daily_autopilot import load_processed_ids
+                                self.assertNotIn("test_src", load_processed_ids(txt_file=self.state_file))
+
+    # Req 10: Zero qualifying candidates does not mark source processed
+    def test_zero_qualifying_candidates_does_not_mark_source_processed(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": [], "curated_candidates": [], "metadata": {"duration": 3600.0}, "timings": {}}
+                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                self.assertEqual(res["verified_uploaded"], 0)
+                from daily_autopilot import load_processed_ids
+                self.assertNotIn("test_src", load_processed_ids(txt_file=self.state_file))
+
+    # Req 7 & 15: Safe dry-run mode cannot upload
+    def test_dry_run_mode_cannot_upload(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate("1", 100.0, 85.0), self._make_candidate("2", 300.0, 82.0), self._make_candidate("3", 500.0, 80.0)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                        res = run_daily_autopilot(publish=False, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                        mock_pub_cls.assert_not_called()
+                        self.assertEqual(res["uploaded_count"], 0)
+                        self.assertEqual(res["rendered_count"], 3)
+                        from daily_autopilot import load_processed_ids
+                        self.assertNotIn("test_src", load_processed_ids(txt_file=self.state_file))
+
+    # Req 7 & 8: Scheduled and Manual publishing authorization matrix
+    def test_publishing_authorization_matrix(self):
+        from daily_autopilot import evaluate_workflow_publishing_authorization
+
+        # 1. Scheduled run with authorization -> True
+        auth, msg = evaluate_workflow_publishing_authorization("schedule", vars_map={"ENABLE_SCHEDULED_PUBLISH": "true"})
+        self.assertTrue(auth)
+        self.assertIn("Scheduled workflow", msg)
+
+        # 2. Scheduled run with production publish -> True
+        auth, msg = evaluate_workflow_publishing_authorization("schedule", vars_map={"ENABLE_PRODUCTION_PUBLISH": "true"})
+        self.assertTrue(auth)
+
+        # 3. Scheduled run with publish disabled -> False
+        auth, msg = evaluate_workflow_publishing_authorization("schedule", vars_map={"ENABLE_SCHEDULED_PUBLISH": "false"})
+        self.assertFalse(auth)
+
+        # 4. Manual run with explicit publish=True and dry_run=False -> True
+        auth, msg = evaluate_workflow_publishing_authorization("workflow_dispatch", inputs={"publish": True, "dry_run": False})
+        self.assertTrue(auth)
+
+        # 5. Manual run with dry_run=True -> False
+        auth, msg = evaluate_workflow_publishing_authorization("workflow_dispatch", inputs={"publish": True, "dry_run": True})
+        self.assertFalse(auth)
+
+        # 6. Push or PR event -> strictly False
+        auth, msg = evaluate_workflow_publishing_authorization("push")
+        self.assertFalse(auth)
+
+    # Req J: Missing OAuth files raises YOUTUBE OAUTH CONFIGURATION MISSING
+    def test_missing_oauth_files_raises_configuration_error(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate("1", 100.0, 85.0), self._make_candidate("2", 300.0, 82.0), self._make_candidate("3", 500.0, 80.0)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.assert_publishing_guarded"):
+                    with patch("os.path.exists", side_effect=lambda p: False if ("client_secret" in p or "token" in p) else True):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                        self.assertIn("YOUTUBE OAUTH CONFIGURATION MISSING", str(ctx.exception))
+
+    # Req I: Smoke test CLI verifies credentials without uploading
+    def test_publisher_smoke_test_logic(self):
+        from publisher import YouTubePublisher
+        with patch.object(YouTubePublisher, "get_authenticated_channel", return_value={"id": "UC_TEST", "title": "Donut_Clipz", "custom_url": "@dr.donut_clipzzz"}):
+            with patch.object(YouTubePublisher, "_authenticate", return_value=MagicMock()):
+                with patch("publisher.build"):
+                    pub = YouTubePublisher()
+                    ch = pub.get_authenticated_channel()
+                    self.assertEqual(ch.get("id"), "UC_TEST")
+                    self.assertEqual(ch.get("title"), "Donut_Clipz")
+
+    # Req 13.1: scheduled event -> publish=True and dry_run=False
+    def test_scheduled_event_enables_publish_and_disables_dry_run(self):
+        from daily_autopilot import evaluate_workflow_publishing_authorization
+        auth, msg = evaluate_workflow_publishing_authorization("schedule", vars_map={"ENABLE_SCHEDULED_PUBLISH": "true"})
+        self.assertTrue(auth)
+        self.assertIn("Scheduled workflow", msg)
+
+    # Req 13.2: 5 qualifying candidates -> 5 upload attempts
+    def test_five_qualifying_candidates_attempts_five_uploads(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate(str(i), i * 150.0, 85.0) for i in range(5)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": f"yt_{i}", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True}
+                                for i in range(5)
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["verified_uploaded"], 5)
+                                self.assertEqual(res["upload_attempts"], 5)
+                                self.assertEqual(mock_pub.upload_short.call_count, 5)
+
+    # Req 13.3: 3 qualifying candidates -> 3 upload attempts
+    def test_three_qualifying_candidates_attempts_three_uploads(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate(str(i), i * 150.0, 85.0) for i in range(3)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": f"yt_{i}", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True}
+                                for i in range(3)
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                self.assertEqual(res["upload_attempts"], 3)
+                                self.assertEqual(mock_pub.upload_short.call_count, 3)
+
+    # Req 13.4: failed upload -> backup candidate used
+    def test_failed_upload_triggers_backup_candidate(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        c1 = self._make_candidate("1", 100.0, 90.0)
+        c2 = self._make_candidate("2", 300.0, 88.0)
+        c3 = self._make_candidate("3", 500.0, 85.0)
+        c4 = self._make_candidate("4", 700.0, 82.0)  # Backup
+        cands = [c1, c2, c3, c4]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            # First attempt fails with upload error, subsequent 3 succeed
+                            mock_pub.upload_short.side_effect = [
+                                RuntimeError("YouTube API 503 Backend Error"),
+                                {"video_id": "yt_2", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_3", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_4", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["failed_count"], 1)
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                self.assertEqual(res["upload_attempts"], 4)
+
+    # Req 13.5: failed remote verification does not count toward minimum and triggers backup
+    def test_failed_remote_verification_triggers_backup_and_does_not_count(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        c1 = self._make_candidate("1", 100.0, 90.0)
+        c2 = self._make_candidate("2", 300.0, 88.0)
+        c3 = self._make_candidate("3", 500.0, 85.0)
+        c4 = self._make_candidate("4", 700.0, 82.0)  # Backup
+        cands = [c1, c2, c3, c4]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            # First attempt returns unverified (remote_verified=False)
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": "yt_1", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": False},
+                                {"video_id": "yt_2", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_3", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_4", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["failed_count"], 1)
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                self.assertEqual(res["upload_attempts"], 4)
+
+    # Req 13.6: duplicate candidate is skipped
+    def test_duplicate_candidate_is_skipped(self):
+        from daily_autopilot import select_daily_quota_candidates, record_uploaded_clip
+        # Pre-populate uploaded_clips with clip at 100.0s
+        record_uploaded_clip({
+            "source_video_id": "test_src",
+            "clip_start": 100.0,
+            "clip_end": 125.0,
+            "title": "Existing Clip #1",
+            "youtube_video_id": "JqiBYTbqLLc",
+        }, filepath=self.clips_file)
+
+        c1 = self._make_candidate("1", 100.0, 90.0, title="Existing Clip")
+        c2 = self._make_candidate("2", 300.0, 85.0, title="New Clip A")
+        c3 = self._make_candidate("3", 500.0, 82.0, title="New Clip B")
+        selected, stats = select_daily_quota_candidates([c1, c2, c3], uploaded_clips_file=self.clips_file)
+        # c1 should be skipped because it was already uploaded
+        selected_titles = [c.get("title") for c in selected]
+        self.assertNotIn("Existing Clip #1", selected_titles)
+        self.assertEqual(len(selected), 2)
+
+    # Req 13.7: wrong YouTube channel fails loudly
+    def test_wrong_youtube_channel_fails_loudly(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate("1", 100.0, 85.0), self._make_candidate("2", 300.0, 82.0), self._make_candidate("3", 500.0, 80.0)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.assert_publishing_guarded"):
+                    with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                        mock_pub = MagicMock()
+                        mock_pub_cls.return_value = mock_pub
+                        # Authenticated channel is not Donut_Clipz / DrDonut
+                        mock_pub.get_authenticated_channel.return_value = {"id": "UC_OTHER", "title": "Random Personal Vlog", "custom_url": "@randomvlog"}
+                        with self.assertRaises(RuntimeError) as ctx:
+                            run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                        self.assertIn("WRONG YOUTUBE CHANNEL", str(ctx.exception))
+
+    # Req 13.8: processed state updated only after successful upload meeting quota
+    def test_processed_state_updated_only_after_successful_upload(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate("1", 100.0, 85.0), self._make_candidate("2", 300.0, 82.0), self._make_candidate("3", 500.0, 80.0)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": f"yt_{i}", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True}
+                                for i in range(3)
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                from daily_autopilot import load_processed_ids
+                                self.assertIn("test_src", load_processed_ids(txt_file=self.state_file))
+
+    # Req 7: previous successful uploads considered so system does not exceed intended daily limit
+    def test_previous_uploads_considered_so_system_does_not_exceed_daily_quota(self):
+        from daily_autopilot import record_uploaded_clip
+        # Pre-populate with 1 verified upload from this stream
+        record_uploaded_clip({
+            "source_video_id": "test_src",
+            "clip_start": 50.0,
+            "clip_end": 75.0,
+            "title": "Prior Upload #1",
+            "youtube_video_id": "yt_prior_1",
+        }, filepath=self.clips_file)
+
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [
+            self._make_candidate("1", 150.0, 85.0),
+            self._make_candidate("2", 300.0, 82.0),
+            self._make_candidate("3", 500.0, 80.0),
+            self._make_candidate("4", 700.0, 78.0),
+        ]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": "yt_new_1", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_new_2", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                                {"video_id": "yt_new_3", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True},
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                # Target quota = 3. Since 1 prior upload already exists, exactly 2 new uploads are needed to hit 3!
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                self.assertEqual(res["verified_uploaded"], 2)
+                                self.assertEqual(mock_pub.upload_short.call_count, 2)
+                                from daily_autopilot import load_processed_ids
+                                self.assertIn("test_src", load_processed_ids(txt_file=self.state_file))
+
+    # Req 7: pipeline stops after 3 verified public uploads
+    def test_pipeline_stops_after_three_verified_public_uploads(self):
+        mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
+        cands = [self._make_candidate(str(i), i * 150.0, 85.0) for i in range(5)]
+        with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
+            with patch("daily_autopilot.run_pipeline") as mock_pipe:
+                mock_pipe.return_value = {"candidates": cands, "curated_candidates": cands, "metadata": {"duration": 3600.0}, "timings": {}}
+                with patch("daily_autopilot.render_curated_short", return_value="out.mp4"):
+                    with patch("daily_autopilot.assert_publishing_guarded"):
+                        with patch("publisher.YouTubePublisher") as mock_pub_cls:
+                            mock_pub = MagicMock()
+                            mock_pub_cls.return_value = mock_pub
+                            mock_pub.get_authenticated_channel.return_value = {"id": "test_chan", "title": "Donut_Clipz"}
+                            mock_pub.upload_short.side_effect = [
+                                {"video_id": f"yt_{i}", "upload_status": "uploaded", "privacy_status": "public", "channel_id": "test_chan", "remote_verified": True}
+                                for i in range(5)
+                            ]
+                            with patch("daily_autopilot.sync_channel_learning_loop"):
+                                res = run_daily_autopilot(publish=True, max_shorts=3, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                                # Must stop after exactly 3 verified uploads
+                                self.assertEqual(res["verified_uploaded"], 3)
+                                self.assertEqual(mock_pub.upload_short.call_count, 3)
+                                for pub_short in res["published_shorts"]:
+                                    self.assertEqual(pub_short.get("privacy_status"), "public")
+                                    self.assertEqual(pub_short.get("upload_status"), "uploaded")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
 

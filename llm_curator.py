@@ -1188,6 +1188,8 @@ def evaluate_and_refine_candidates(
     if max_candidates_limit is None:
         max_candidates_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "40"))
 
+    print(f"[LLM Curator] Effective MAX_CANDIDATES_TO_EVALUATE: {max_candidates_limit}")
+
     if len(valid_candidates) > max_candidates_limit:
         print(f"[LLM Curator] Enforcing candidate limit: prioritizing {len(valid_candidates)} candidates (limit: {max_candidates_limit}).")
         from candidate_discovery import pre_rank_candidates

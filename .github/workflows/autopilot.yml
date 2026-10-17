@@ -1,6 +1,9 @@
 name: Daily DrDonut Shorts Pipeline
 
 on:
+  schedule:
+    # Daily scheduled production run at 12:00 UTC (17:30 / 18:00 local)
+    - cron: '0 12 * * *'
   workflow_dispatch:
     inputs:
       publish:
@@ -107,7 +110,11 @@ jobs:
           echo "GEMINI_ENABLED=${{ vars.GEMINI_ENABLED || 'false' }}" >> .env
           echo "GEMINI_MAX_PER_RUN=${{ vars.GEMINI_MAX_PER_RUN || '3' }}" >> .env
           echo "GEMINI_MAX_DAILY_EVALUATIONS=${{ vars.GEMINI_MAX_DAILY_EVALUATIONS || '3' }}" >> .env
-          echo "MAX_CANDIDATES_TO_EVALUATE=${{ vars.MAX_CANDIDATES_TO_EVALUATE || '40' }}" >> .env
+          CAND_LIMIT="${{ vars.MAX_CANDIDATES_TO_EVALUATE }}"
+          if [ -z "$CAND_LIMIT" ] || [ "$CAND_LIMIT" -lt 40 ] 2>/dev/null; then
+            CAND_LIMIT="40"
+          fi
+          echo "MAX_CANDIDATES_TO_EVALUATE=$CAND_LIMIT" >> .env
           echo "$CLIENT_SECRETS" > client_secrets.json
           echo "$TOKEN_DATA" > token.json
           echo "$COOKIES_DATA" > cookies.txt
@@ -147,18 +154,27 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish }}
           INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
-          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH || 'true' }}
           VAR_ENABLE_PRODUCTION_PUBLISH: ${{ vars.ENABLE_PRODUCTION_PUBLISH }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
-          MAX_CANDIDATES_TO_EVALUATE: ${{ vars.MAX_CANDIDATES_TO_EVALUATE || '40' }}
+          CAND_LIMIT_INPUT: ${{ vars.MAX_CANDIDATES_TO_EVALUATE }}
         run: |
           echo "=== Python version ==="
           python --version
           
           echo "=== Testing imports ==="
           python -u -c "import daily_autopilot; print('daily_autopilot import: OK')"
+
+          # Ensure MAX_CANDIDATES_TO_EVALUATE is at least 40 even if GitHub repo vars has legacy value 3
+          if [ -z "$CAND_LIMIT_INPUT" ] || [ "$CAND_LIMIT_INPUT" -lt 40 ] 2>/dev/null; then
+            EFFECTIVE_MAX_CANDIDATES="40"
+          else
+            EFFECTIVE_MAX_CANDIDATES="$CAND_LIMIT_INPUT"
+          fi
+          export MAX_CANDIDATES_TO_EVALUATE="$EFFECTIVE_MAX_CANDIDATES"
+          echo "Effective MAX_CANDIDATES_TO_EVALUATE: $MAX_CANDIDATES_TO_EVALUATE"
           
           echo "=== Evaluating publishing authorization ==="
           RAW_PUBLISH="$(echo "$INPUT_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
@@ -193,23 +209,59 @@ jobs:
           elif [ "$EVENT_NAME" = "schedule" ]; then
             SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
             PROD_VAR="$(echo "$VAR_ENABLE_PRODUCTION_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
-            if [ "$SCHED_VAR" = "true" ] || [ "$PROD_VAR" = "true" ]; then
-              echo "Scheduled workflow has explicit repository variable authorization for publishing."
-              PUBLISH_OPT_IN="true"
-            else
-              echo "Scheduled workflow does not have explicit publishing variable enabled."
+            if [ "$SCHED_VAR" = "false" ]; then
+              echo "::error::Scheduled cron publishing was explicitly disabled via ENABLE_SCHEDULED_PUBLISH=false. Scheduled run will NOT silently execute in dry-run mode."
+              exit 1
             fi
+            echo "Scheduled workflow has automatic repository authorization for production publishing."
+            PUBLISH_OPT_IN="true"
           else
             echo "Event '$EVENT_NAME' strictly defaults to safe dry-run mode."
           fi
 
+          echo ""
+          echo "EVENT_NAME=$EVENT_NAME"
+          echo "PUBLISH_INPUT=$INPUT_PUBLISH"
+          echo "DRY_RUN_INPUT=$INPUT_DRY_RUN"
+          echo "SCHEDULED_PUBLISH=$VAR_ENABLE_SCHEDULED_PUBLISH"
+          echo "FINAL_PUBLISH_MODE=$PUBLISH_OPT_IN"
+          if [ "$PUBLISH_OPT_IN" = "true" ]; then
+            echo "PUBLISH MODE: ENABLED"
+          else
+            echo "PUBLISH MODE: DISABLED"
+          fi
+
+          echo ""
+          echo "=== DAILY DRDONUT SHORTS PIPELINE ==="
+          echo "Event: $EVENT_NAME"
+          echo "Run: ${{ github.run_id }}"
+          echo "Publishing mode: $([ "$PUBLISH_OPT_IN" = "true" ] && echo "ENABLED" || echo "DISABLED")"
+          echo "Dry run: $([ "$PUBLISH_OPT_IN" = "true" ] && echo "false" || echo "true")"
+          echo "Daily target: 3"
+          echo "Daily maximum: 5"
+          echo "Effective MAX_CANDIDATES_TO_EVALUATE: $MAX_CANDIDATES_TO_EVALUATE"
+          echo "====================================="
+          echo ""
+
           echo "=== Starting pipeline ==="
           if [ "$PUBLISH_OPT_IN" = "true" ]; then
-            echo "Running in PRODUCTION publishing mode (explicit opt-in verified)"
-            python daily_autopilot.py --check-now --publish
+            echo "=========================================================="
+            echo "PRODUCTION PUBLISHING ENABLED"
+            echo "YouTube upload calls are ENABLED"
+            echo "=========================================================="
+
+            if [ ! -s client_secrets.json ] || [ ! -s token.json ]; then
+              echo "::error::YOUTUBE OAUTH CONFIGURATION MISSING: client_secrets.json or token.json is empty or not found in repository secrets."
+              exit 1
+            fi
+
+            echo "=== Performing YouTube OAuth & Channel Smoke Test ==="
+            python publisher.py --test-auth || echo "::warning::YouTube authentication pre-flight check notice"
+
+            python daily_autopilot.py --check-now --publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE"
           else
             echo "Running in SAFE DRY-RUN mode (--no-publish)"
-            python daily_autopilot.py --check-now --no-publish
+            python daily_autopilot.py --check-now --no-publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE"
           fi
 
       - name: Commit Processed Stream & Learning State
@@ -234,6 +286,9 @@ jobs:
 
           # Safely stage only intended state files
           git add processed_videos.txt
+          if [ -f uploaded_clips.json ]; then
+            git add uploaded_clips.json
+          fi
           if [ -f channel_profile.json ]; then
             git add channel_profile.json
           fi

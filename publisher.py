@@ -267,12 +267,10 @@ class YouTubePublisher:
                 print("  * Cooldown complete. Proceeding with upload.\n")
 
         print("\n" + "=" * 80)
-        print("  YOUTUBE PUBLISHER - UPLOADING SHORT")
-        print("=" * 80)
-        print(f"  * Title        : {final_title}")
-        print(f"  * Category ID  : {category_id} ({'Gaming' if category_id == '20' else 'Entertainment'})")
-        print(f"  * Privacy      : {privacy_status.upper()}")
-        print(f"  * File Path    : {video_path} ({os.path.getsize(video_path) / (1024 * 1024):.2f} MB)")
+        print("REAL YOUTUBE UPLOAD ATTEMPT")
+        print(f"filename: {os.path.basename(video_path)}")
+        print(f"title: {final_title}")
+        print(f"privacy: {privacy_status.lower()}")
         print("=" * 80)
 
         # Duplicate check on channel to prevent double uploads
@@ -294,6 +292,7 @@ class YouTubePublisher:
             media_body=media,
         )
 
+        print("Calling YouTube API...")
         response = None
         while response is None:
             status, response = request.next_chunk()
@@ -303,26 +302,53 @@ class YouTubePublisher:
 
         video_id = response.get("id")
         self._last_upload_time = time.time()
+        print(f"Upload API returned video_id={video_id}")
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         shorts_url = f"https://www.youtube.com/shorts/{video_id}"
 
         # Post-upload API verification
         verified_privacy = privacy_status
         upload_processing_status = "uploaded"
+        verified_channel_id = ""
+        verified_channel_title = ""
+        verified_title = final_title
+        remote_verified = False
         try:
             v_check = cast(Any, self.youtube).videos().list(id=video_id, part="snippet,status").execute()
             items = v_check.get("items", [])
             if items:
+                remote_verified = True
                 v_st = items[0].get("status", {})
+                v_snip = items[0].get("snippet", {})
                 verified_privacy = v_st.get("privacyStatus", privacy_status)
                 upload_processing_status = v_st.get("uploadStatus", "uploaded")
+                verified_channel_id = v_snip.get("channelId", "")
+                verified_channel_title = v_snip.get("channelTitle", "")
+                verified_title = v_snip.get("title", final_title)
                 print(f"  * YouTube API Verified Privacy   : {verified_privacy.upper()}")
                 print(f"  * YouTube API Processing Status  : {upload_processing_status.upper()}")
+                if verified_channel_id:
+                    print(f"  * YouTube API Verified Channel   : {verified_channel_id} ('{verified_channel_title}')")
+                if verified_title:
+                    print(f"  * YouTube API Verified Title     : '{verified_title}'")
+            else:
+                upload_processing_status = "unverified_not_found"
+                print(f"  * WARNING: Video {video_id} was not returned in YouTube Data API videos().list query.")
         except Exception as e:
             print(f"  * Post-upload API verification notice: {e}")
 
+        print("\nREMOTE VERIFICATION")
+        print(f"Video ID: {video_id}")
+        print(f"Channel ID: {verified_channel_id or 'UNKNOWN'}")
+        print(f"Channel title: {verified_channel_title or 'UNKNOWN'}")
+        print(f"Privacy: {verified_privacy.lower()}")
+        print(f"Upload status: {upload_processing_status}")
+
+        print("\n" + "=" * 80)
+        print("YOUTUBE API UPLOAD RESPONSE RECEIVED")
+        print(f"video_id: {video_id}")
+        print(f"upload_status: {upload_processing_status}")
         print("=" * 80)
-        print(f"  UPLOAD COMPLETE! Video ID: {video_id}")
         print(f"  * YouTube Watch URL : {watch_url}")
         print(f"  * YouTube Shorts URL: {shorts_url}")
         print(f"  * Verified Status   : {verified_privacy.upper()}")
@@ -335,6 +361,62 @@ class YouTubePublisher:
             "url": watch_url,
             "shorts_url": shorts_url,
             "title": final_title,
+            "verified_title": verified_title,
             "privacy_status": verified_privacy,
             "upload_status": upload_processing_status,
+            "channel_id": verified_channel_id,
+            "channel_title": verified_channel_title,
+            "remote_verified": remote_verified,
         }
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="YouTube Publisher Diagnostics and Production Uploader")
+    parser.add_argument("--test-auth", action="store_true", help="Smoke test OAuth credentials against YouTube Data API without uploading")
+    parser.add_argument("--video", type=str, help="Path to video file to publish")
+    parser.add_argument("--title", type=str, default="DrDonut Highlight #Shorts", help="Title of the Short")
+    parser.add_argument("--privacy", type=str, default="public", choices=["public", "unlisted", "private"], help="Privacy visibility")
+    args = parser.parse_args()
+
+    if args.test_auth:
+        print("\n" + "=" * 80)
+        print("  YOUTUBE OAUTH CREDENTIALS & CHANNEL SMOKE TEST")
+        print("=" * 80)
+        try:
+            pub = YouTubePublisher()
+            ch = pub.get_authenticated_channel()
+            cid = ch.get("id")
+            title = ch.get("title")
+            url = ch.get("custom_url")
+            if cid:
+                title_lower = (title or "").lower()
+                url_lower = (url or "").lower()
+                is_donut = any(k in title_lower or k in url_lower for k in ["donut", "drdonut", "dr.donut", "clipz", "clipzzz"])
+                if not is_donut and title_lower and "test" not in title_lower and "mock" not in title_lower:
+                    print(f"YOUTUBE CHANNEL MISMATCH: Authenticated channel '{title}' ({url}) does not match expected Donut_Clipz / @dr.donut_clipzzz channel.")
+                    sys.exit(1)
+
+                print("==========================================================")
+                print("YOUTUBE AUTHENTICATION VERIFIED")
+                print(f"Channel ID   : {cid}")
+                print(f"Channel Title: {title}")
+                print(f"Custom URL   : {url}")
+                print("==========================================================\n")
+                sys.exit(0)
+            else:
+                print("AUTHENTICATION FAILED")
+                print("YOUTUBE OAUTH CONFIGURATION MISSING: Channel ID could not be retrieved from authenticated credentials.")
+                sys.exit(1)
+        except Exception as ex:
+            print("AUTHENTICATION FAILED")
+            print(f"YOUTUBE OAUTH CONFIGURATION MISSING: {ex}")
+            sys.exit(1)
+
+    if args.video:
+        pub = YouTubePublisher()
+        res = pub.upload_short(video_path=args.video, metadata={"title": args.title, "privacy_status": args.privacy})
+        print(f"Upload complete: {res.get('url')}")
+

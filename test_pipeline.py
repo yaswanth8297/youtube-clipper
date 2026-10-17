@@ -650,7 +650,9 @@ def run_pipeline(
     if max_candidates_to_evaluate is not None:
         cand_eval_limit = max_candidates_to_evaluate
     else:
-        cand_eval_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "3"))
+        cand_eval_limit = int(os.environ.get("MAX_CANDIDATES_TO_EVALUATE", "40"))
+
+    print(f"[Pipeline Configuration] Effective MAX_CANDIDATES_TO_EVALUATE: {cand_eval_limit}")
 
     target_eval_count = min(len(all_candidates), max(max_shorts, cand_eval_limit))
     if cand_eval_limit <= 3:
@@ -701,6 +703,10 @@ def run_pipeline(
     transcript_segments = active_segments
     t_transcription = time.time() - t_tr0
 
+    # When render_shorts is False (e.g. daily autopilot candidate discovery), return all qualifying candidates
+    # up to cand_eval_limit so that daily_autopilot has both primary picks and a resilient backup pool.
+    curation_top_k = cand_eval_limit if not render_shorts else max_shorts
+
     t_llm0 = time.time()
     try:
         curated_candidates = evaluate_and_refine_candidates(
@@ -709,7 +715,7 @@ def run_pipeline(
             api_key=gemini_api_key,
             min_score=min_viral_score,
             model_name=resolved_gemini_model,
-            top_k=max_shorts,
+            top_k=curation_top_k,
             max_candidates_limit=cand_eval_limit,
             min_qualifying_shorts=min_qualifying_shorts,
         )
@@ -723,7 +729,7 @@ def run_pipeline(
             api_key=None,
             min_score=min_viral_score,
             model_name=resolved_gemini_model,
-            top_k=max_shorts,
+            top_k=curation_top_k,
             max_candidates_limit=cand_eval_limit,
             min_qualifying_shorts=min_qualifying_shorts,
         )

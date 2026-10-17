@@ -264,7 +264,7 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                     "metadata": {"duration": 3600.0},
                     "timings": {},
                 }
-                result = run_daily_autopilot(publish=False)
+                result = run_daily_autopilot(publish=False, max_source_videos=1)
                 # Exactly one source pipeline call
                 self.assertEqual(mock_pipeline.call_count, 1)
 
@@ -774,8 +774,8 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                     "metadata": {"title": "Stream 1", "duration": 1800.0},
                     "candidates": [],
                 }
-                res = run_daily_autopilot(publish=False)
-                # Exactly 1 pipeline run for the first source
+                res = run_daily_autopilot(publish=False, max_source_videos=1)
+                # Exactly 1 pipeline run for the first source when max_source_videos=1
                 mock_pipeline.assert_called_once()
                 self.assertEqual(mock_pipeline.call_args[1]["youtube_url"], "https://youtube.com/watch?v=stream_1")
 
@@ -1012,6 +1012,7 @@ class TestFreeTierProductionSuite(unittest.TestCase):
                                             render_shorts=False,
                                             publish=False,
                                             skip_intro_seconds=0,
+                                            max_candidates_to_evaluate=3,
                                         )
 
                                         # Transcription stage must receive at most 3 candidates
