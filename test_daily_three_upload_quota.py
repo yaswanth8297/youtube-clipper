@@ -272,7 +272,7 @@ class TestDailyThreeUploadQuota(unittest.TestCase):
     # 7. Three successful uploads are required before quota is considered complete.
     # =========================================================================
     def test_07_three_successful_uploads_required_for_complete_quota(self):
-        self.assertEqual(DAILY_UPLOAD_TARGET, 3)
+        self.assertEqual(DAILY_UPLOAD_TARGET, 5)
         self.assertEqual(DAILY_MIN_UPLOADS, 3)
 
         mock_source = [{"video_id": "src_1", "url": "https://youtu.be/src_1", "title": "Stream 1"}]

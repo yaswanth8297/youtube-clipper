@@ -129,6 +129,15 @@ class YouTubePublisher:
                         "Please place your Google Cloud client_secret.json (or client_secrets.json) in the project root."
                     )
 
+                # In CI or headless environments, do not hang trying to open a browser
+                is_ci = os.environ.get("CI", "").strip().lower() in ("true", "1", "yes") or os.environ.get("GITHUB_ACTIONS") == "true"
+                is_headless = not sys.stdin.isatty() or is_ci
+                if is_headless:
+                    raise RuntimeError(
+                        "OAuth credentials expired, revoked, or missing, and interactive login flow cannot run "
+                        "in headless/CI environment. Please re-authenticate locally and update repository secrets (TOKEN_DATA)."
+                    )
+
                 print(f"\n[Publisher] Initiating OAuth 2.0 login flow with {self.client_secrets_file}...")
                 print("[Publisher] A browser window will open to authorize YouTube Upload permissions.")
                 flow = InstalledAppFlow.from_client_secrets_file(

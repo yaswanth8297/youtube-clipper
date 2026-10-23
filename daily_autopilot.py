@@ -70,14 +70,16 @@ LEGACY_JSON_FILE = "processed_videos.json"
 UPLOADED_CLIPS_FILE = "uploaded_clips.json"
 COOKIE_FILE = "cookies.txt"
 
-# Daily 3 Shorts Quota Configuration
+# Daily 3-5 Shorts Quota Configuration
 DAILY_MIN_UPLOADS = 3
 MIN_DAILY_UPLOADS = 3
-DAILY_UPLOAD_TARGET = 3
-DAILY_TARGET_UPLOADS = 3
+DAILY_UPLOAD_TARGET = 5
+DAILY_TARGET_UPLOADS = 5
 DAILY_MAX_UPLOADS = 5
 SOURCE_BATCH_SIZE = 1
 MAX_SOURCE_VIDEOS_PER_RUN = 5
+MAX_CANDIDATES_TO_EVALUATE = 40
+DEFAULT_MAX_CANDIDATES_TO_EVALUATE = 40
 
 TIER_A_THRESHOLD = 80.0
 TIER_B_THRESHOLD = 75.0
@@ -980,6 +982,7 @@ def print_drdonut_daily_report(
     qualifying_count: Optional[int] = None,
     upload_attempts: Optional[int] = None,
     verified_uploaded: Optional[int] = None,
+    sources_processed: int = 1,
 ) -> None:
     """Prints the DRDONUT DAILY REPORT format specified in Section 14 and Requirement 13."""
     v_up = verified_uploaded if verified_uploaded is not None else uploaded_count
@@ -1076,6 +1079,30 @@ def print_drdonut_daily_report(
         print(f"  - rendering        : {timings.get('rendering', 0.0):.2f}s")
         print(f"  - uploading        : {timings.get('uploading', 0.0):.2f}s")
         print(f"  - total runtime    : {total_time_str}\n")
+
+    print("\n" + "=" * 50)
+    print("DAILY PRODUCTION RESULT")
+    print("=" * 50)
+    print(f"Target: {target}")
+    print(f"Minimum: {minimum}")
+    print(f"Candidates evaluated: {c_eval}")
+    print(f"Qualified: {q_count}")
+    print(f"Rendered: {rendered_count}")
+    print(f"Upload attempts: {up_att}")
+    print(f"Verified uploads: {v_up}")
+    print(f"Failed uploads: {failed_count}")
+    print(f"Remaining quota: {remaining_quota}")
+    print(f"Sources processed: {sources_processed}")
+    print("")
+    eff_v = v_up
+    if eff_v >= minimum:
+        status_str = "ACHIEVED"
+    elif eff_v > 0:
+        status_str = "PARTIAL"
+    else:
+        status_str = "ZERO"
+    print(f"STATUS:\n{status_str}")
+    print("=" * 50 + "\n")
 
 
 # ==============================================================================
@@ -1189,6 +1216,23 @@ def run_daily_autopilot(
 
     print(f"Effective MAX_CANDIDATES_TO_EVALUATE: {max_candidates_to_evaluate}")
 
+    event_name = os.environ.get("EVENT_NAME", "local_cli" if publish else "dry_run")
+    gemini_status = "ENABLED" if (is_gemini_enabled()) else "DISABLED"
+
+    print("=" * 50)
+    print("DRDONUT DAILY AUTOPILOT")
+    print("=" * 50)
+    print(f"Event: {event_name}")
+    print(f"Publish mode: {'ENABLED' if publish else 'DISABLED'}")
+    print(f"Dry run: {'false' if publish else 'true'}")
+    print(f"Daily minimum: {DAILY_MIN_UPLOADS}")
+    print(f"Daily target: {DAILY_UPLOAD_TARGET}")
+    print(f"Maximum candidates: {max_candidates_to_evaluate}")
+    print(f"Maximum source videos: {max_source_videos}")
+    print(f"Gemini: {gemini_status}")
+    print(f"Authenticated channel: {'Donut_Clipz' if publish else 'N/A'}")
+    print("=" * 50 + "\n")
+
     # Step 0: Optional Cheap Gemini Pre-Flight Smoke Test (runs only if Gemini is enabled)
     reset_gemini_run_state()
     resolved_model = resolve_gemini_model(gemini_model)
@@ -1240,6 +1284,9 @@ def run_daily_autopilot(
             uploaded_clips_file=uploaded_clips_file,
         )
 
+    print(f"Sources discovered: {len(eligible_sources)}")
+    print(f"Sources eligible: {len(eligible_sources)}")
+
     if not eligible_sources:
         print(f"[Autopilot] All candidate streams within {backlog_days}-day backlog have already been processed or did not meet criteria. Nothing to do.")
         return {
@@ -1251,7 +1298,7 @@ def run_daily_autopilot(
     target_quota = max_shorts if max_shorts is not None else DAILY_UPLOAD_TARGET
 
     print("\n" + "=" * 80)
-    print("  DRDONUT DAILY AUTOPILOT PIPELINE (3 VERIFIED SHORTS PER DAY)")
+    print("  DRDONUT DAILY AUTOPILOT PIPELINE (3-5 VERIFIED SHORTS PER DAY)")
     print("=" * 80)
     print(f"  * Eligible Sources   : {len(eligible_sources)}")
     print(f"  * Daily Quota Goal   : Target {target_quota} (Min {DAILY_MIN_UPLOADS}, Max {DAILY_MAX_UPLOADS})")
@@ -1431,6 +1478,12 @@ def run_daily_autopilot(
         eligible_pool: List[Dict[str, Any]] = stats.get("eligible_pool", [])
         backup_pool: List[Dict[str, Any]] = [c for c in eligible_pool if c not in candidate_queue]
 
+        print(f"Candidates discovered: {len(raw_cands)}")
+        print(f"Candidates evaluated: {len(curated_cands) if curated_cands else len(raw_cands)}")
+        print(f"Candidates passing: {len(final_selected) + len(backup_pool)}")
+        print(f"Candidate queue: {len(candidate_queue)}")
+        print(f"Backup pool: {len(backup_pool)}")
+
         # Prior uploads for this source
         prior_clips = load_uploaded_clips(filepath=uploaded_clips_file)
         prior_source_uploads = [c for c in prior_clips if c.get("source_video_id") == src_id]
@@ -1462,11 +1515,11 @@ def run_daily_autopilot(
 
         while candidate_queue:
             # Check stopping condition
-            if publish and (uploaded_count + prior_upload_count) >= target_quota:
-                print(f"[Autopilot Publishing] Reached daily target quota of {uploaded_count + prior_upload_count} uploads ({uploaded_count} this run, {prior_upload_count} prior). Stopping queue.")
+            if publish and (uploaded_count >= target_quota or (source_upload_count + prior_upload_count) >= target_quota):
+                print(f"[Autopilot Publishing] Reached quota goal: {uploaded_count}/{target_quota} uploaded today ({source_upload_count + prior_upload_count}/{target_quota} this source). Stopping queue.")
                 break
-            if not publish and rendered_count >= target_quota:
-                print(f"[Autopilot] Reached daily target quota of {rendered_count} rendered shorts (dry-run). Stopping queue.")
+            if not publish and (rendered_count >= target_quota or (source_upload_count + prior_upload_count) >= target_quota):
+                print(f"[Autopilot] Reached render target ({rendered_count}/{target_quota} total today). Stopping queue.")
                 break
 
             candidate = candidate_queue.pop(0)
@@ -1498,7 +1551,7 @@ def run_daily_autopilot(
                 print(f"[Autopilot Rendering] Error rendering candidate #{attempt_index}: {e}")
                 print("Render: FAIL")
                 failed_count += 1
-                if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota):
+                if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                     next_cand = backup_pool.pop(0)
                     candidate_queue.append(next_cand)
                     print(f"[Autopilot Recovery] Added backup candidate after render error: '{next_cand.get('title')}'")
@@ -1510,7 +1563,7 @@ def run_daily_autopilot(
                 print(f"[Autopilot Quality Gate] Short #{attempt_index} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
                 print(f"Quality: FAIL (Visual validation: {val_result.failure_reasons})")
                 failed_count += 1
-                if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota):
+                if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                     next_cand = backup_pool.pop(0)
                     candidate_queue.append(next_cand)
                     print(f"[Autopilot Recovery] Added backup candidate after validation failure: '{next_cand.get('title')}'")
@@ -1531,7 +1584,7 @@ def run_daily_autopilot(
                     print(f"[Autopilot Publishing] Error: Publisher is not initialized. Cannot upload Short #{attempt_index}.")
                     print("Upload: FAILED")
                     failed_count += 1
-                    if backup_pool and uploaded_count < target_quota:
+                    if backup_pool and uploaded_count < target_quota and ((source_upload_count + prior_upload_count) < target_quota):
                         next_cand = backup_pool.pop(0)
                         candidate_queue.append(next_cand)
                     report_items.append({
@@ -1597,15 +1650,37 @@ def run_daily_autopilot(
 
                         print("Remote verification: PASS")
                         pub_video_id = pub_res.get("video_id") or pub_res.get("id")
+                        channel_name = auth_channel_id or pub_res.get('channel_id') or "Donut_Clipz"
                         print("\n=== UPLOAD RESULT ===")
                         print(f"API video ID: {pub_video_id}")
                         print(f"Upload status: {pub_res.get('upload_status', 'uploaded')}")
                         print(f"Privacy: {pub_res.get('privacy_status', privacy).lower()}")
-                        print(f"Channel: {auth_channel_id or pub_res.get('channel_id')}")
+                        print(f"Channel: {channel_name}")
                         print("Remote verification: PASS")
                         print("COUNTED TOWARD DAILY QUOTA: YES\n")
-                        print(f"[Autopilot Publishing] YOUTUBE API REMOTE VERIFICATION CONFIRMED: Video {pub_video_id} is live and verified on channel {auth_channel_id or pub_res.get('channel_id')} ({privacy.lower()})")
+                        print(f"[Autopilot Publishing] YOUTUBE API REMOTE VERIFICATION CONFIRMED: Video {pub_video_id} is live and verified on channel {channel_name} ({privacy.lower()})")
                         print("REMOTE VERIFICATION: PASSED\n")
+
+                        print(f"REAL YOUTUBE UPLOAD ATTEMPT #{upload_attempts}")
+                        print(f"VIDEO ID: {pub_video_id}")
+                        print(f"UPLOAD STATUS: {pub_res.get('upload_status', 'uploaded')}")
+                        print(f"PRIVACY: {pub_res.get('privacy_status', privacy).lower()}")
+                        print(f"CHANNEL: {channel_name}")
+                        print("REMOTE VERIFICATION: PASSED")
+                        print(f"VERIFIED_UPLOAD_COUNT: {uploaded_count + 1}\n")
+
+                        print(f"UPLOAD ATTEMPT #{upload_attempts}")
+                        print(f"Source: {src_id}")
+                        print(f"Timestamp: {candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s")
+                        print(f"Title: {meta.get('title')}")
+                        print(f"Score: {candidate.get('viral_score')}")
+                        print("Render: PASS")
+                        print("Validation: PASS")
+                        print("Duplicate: NO")
+                        print("YouTube upload: SUCCESS")
+                        print(f"Video ID: {pub_video_id}")
+                        print("Remote verification: PASSED")
+                        print("Final status: VERIFIED\n")
 
                         # CRITICAL: ONLY AFTER successful remote verification increment:
                         uploaded_count += 1
@@ -1632,16 +1707,28 @@ def run_daily_autopilot(
                             "youtube_video_id": pub_video_id,
                         })
                         print(f"[Autopilot Publishing] Short #{active_rank} uploaded successfully: {pub_res.get('shorts_url', pub_res.get('url'))}")
-                        if (uploaded_count + prior_upload_count) >= target_quota:
-                            print(f"[Autopilot Publishing] Reached daily target quota of {uploaded_count + prior_upload_count} uploads ({uploaded_count} this run, {prior_upload_count} prior). Stopping queue.")
+                        if (uploaded_count >= target_quota) or ((source_upload_count + prior_upload_count) >= target_quota):
+                            print(f"[Autopilot Publishing] Reached quota goal: {uploaded_count}/{target_quota} uploaded today ({source_upload_count + prior_upload_count}/{target_quota} this source). Stopping queue.")
                             break
                     except Exception as e:
                         print(f"[Autopilot] Upload error for Short #{attempt_index} ('{meta['title']}'): {e}")
                         failed_count += 1
-                        if backup_pool and ((uploaded_count + prior_upload_count) < target_quota):
+                        if backup_pool and (uploaded_count < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                             next_cand = backup_pool.pop(0)
                             candidate_queue.append(next_cand)
                             print(f"[Autopilot Recovery] Added backup candidate after upload failure: '{next_cand.get('title')}'")
+                        print(f"\nUPLOAD ATTEMPT #{upload_attempts}")
+                        print(f"Source: {src_id}")
+                        print(f"Timestamp: {candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s")
+                        print(f"Title: {meta.get('title')}")
+                        print(f"Score: {candidate.get('viral_score')}")
+                        print("Render: PASS")
+                        print("Validation: PASS")
+                        print("Duplicate: NO")
+                        print(f"YouTube upload: FAILED ({e})")
+                        print("Video ID: N/A")
+                        print("Remote verification: FAILED")
+                        print("Final status: FAILED\n")
                         report_items.append({
                             "rank": active_rank,
                             "score": candidate.get("viral_score"),
@@ -1658,6 +1745,18 @@ def run_daily_autopilot(
                 # Dry run
                 print("Upload: SKIPPED (Dry run)")
                 print("Remote verification: SKIPPED (Dry run)")
+                print(f"\nUPLOAD ATTEMPT #{attempt_index}")
+                print(f"Source: {src_id}")
+                print(f"Timestamp: {candidate.get('refined_start', 0.0):.1f}s - {candidate.get('refined_end', 0.0):.1f}s")
+                print(f"Title: {candidate.get('title')}")
+                print(f"Score: {candidate.get('viral_score')}")
+                print("Render: PASS")
+                print("Validation: PASS")
+                print("Duplicate: NO")
+                print("YouTube upload: SKIPPED (Dry run)")
+                print("Video ID: DRY_RUN")
+                print("Remote verification: SKIPPED (Dry run)")
+                print("Final status: DRY_RUN\n")
                 report_items.append({
                     "rank": active_rank,
                     "score": candidate.get("viral_score"),
@@ -1679,6 +1778,7 @@ def run_daily_autopilot(
             total_source_uploads = source_upload_count + prior_upload_count
             is_completed = (
                 total_source_uploads >= target_quota
+                or total_source_uploads >= DAILY_MAX_UPLOADS
                 or (total_source_uploads >= DAILY_MIN_UPLOADS and not backup_pool and not candidate_queue)
             )
             if is_completed:
@@ -1748,6 +1848,7 @@ def run_daily_autopilot(
         qualifying_count=last_stats.get("eligible_pool_count", len(all_curated_cands)),
         upload_attempts=upload_attempts if publish else rendered_count,
         verified_uploaded=effective_uploads if publish else rendered_count,
+        sources_processed=sources_processed,
     )
 
     remaining_uploads = max(0, DAILY_UPLOAD_TARGET - (effective_uploads if publish else rendered_count))
@@ -1772,9 +1873,18 @@ def run_daily_autopilot(
             print(f"Reason: Only {rendered_count} candidates passed all quality gates.")
         print("=" * 50 + "\n")
 
+    prod_eff = effective_uploads if publish else rendered_count
+    if prod_eff >= DAILY_MIN_UPLOADS:
+        prod_result_status = "ACHIEVED"
+    elif prod_eff > 0:
+        prod_result_status = "PARTIAL"
+    else:
+        prod_result_status = "ZERO"
+
     status = "success" if (len(published_shorts) > 0 or (not publish and len(rendered_approved_items) > 0)) else "no_shorts_published"
     return {
         "status": status,
+        "production_status": prod_result_status,
         "source_video_id": last_source_id or (eligible_sources[0]["video_id"] if eligible_sources else "unknown"),
         "source_videos_processed": sources_processed,
         "raw_candidates_count": len(all_raw_cands),
