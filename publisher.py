@@ -1,4 +1,5 @@
 import os
+import sys
 import pickle
 import time
 from typing import Any, Dict, List, Optional, cast
@@ -98,56 +99,98 @@ class YouTubePublisher:
     def _authenticate(self):
         """Loads cached OAuth credentials or initiates browser authorization."""
         creds = None
+        token_load_error = None
+        has_refresh_token = False
+
+        is_ci = os.environ.get("CI", "").strip().lower() in ("true", "1", "yes") or os.environ.get("GITHUB_ACTIONS") == "true"
+        is_headless = not sys.stdin.isatty() or is_ci or os.environ.get("HEADLESS", "").strip().lower() in ("true", "1", "yes")
 
         # 1. Check for cached token file
         if os.path.exists(self.token_file):
             try:
                 if self.token_file.endswith(".json"):
                     from google.oauth2.credentials import Credentials
+                    try:
+                        import json
+                        with open(self.token_file, "r", encoding="utf-8") as f:
+                            raw_data = json.load(f)
+                            if isinstance(raw_data, dict):
+                                has_refresh_token = bool(raw_data.get("refresh_token"))
+                    except Exception:
+                        pass
                     creds = Credentials.from_authorized_user_file(self.token_file, SCOPES)
                 else:
                     with open(self.token_file, "rb") as token:
                         creds = pickle.load(token)
+                    has_refresh_token = bool(getattr(creds, "refresh_token", None))
             except Exception as e:
+                token_load_error = e
                 print(f"[Publisher] Warning: Failed to load cached token from {self.token_file}: {e}")
                 creds = None
+        else:
+            token_load_error = FileNotFoundError(f"OAuth token file not found: {self.token_file}")
 
         # 2. Refresh expired token or run new authorization flow
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                print("[Publisher] Refreshing expired OAuth 2.0 access token...")
-                try:
-                    creds.refresh(Request())
-                except Exception as e:
-                    print(f"[Publisher] Token refresh failed ({e}). Re-initiating authorization...")
+        refresh_error = None
+        if creds:
+            if not creds.valid:
+                if creds.expired and creds.refresh_token:
+                    print("[Publisher] Refreshing expired OAuth 2.0 access token via refresh_token...")
+                    try:
+                        creds.refresh(Request())
+                        print("[Publisher] Successfully refreshed OAuth access token.")
+                        try:
+                            if self.token_file.endswith(".json"):
+                                with open(self.token_file, "w", encoding="utf-8") as token_out:
+                                    token_out.write(creds.to_json())
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        refresh_error = e
+                        print(f"[Publisher] Token refresh failed ({e}).")
+                        creds = None
+                elif not creds.refresh_token:
+                    refresh_error = ValueError("OAuth token file is expired and contains no 'refresh_token'.")
+                    print("[Publisher] Token expired and lacks a refresh_token.")
                     creds = None
 
-            if not creds:
-                if not os.path.exists(self.client_secrets_file):
-                    raise FileNotFoundError(
-                        f"OAuth client secret file not found: {self.client_secrets_file}. "
-                        "Please place your Google Cloud client_secret.json (or client_secrets.json) in the project root."
-                    )
-
-                # In CI or headless environments, do not hang trying to open a browser
-                is_ci = os.environ.get("CI", "").strip().lower() in ("true", "1", "yes") or os.environ.get("GITHUB_ACTIONS") == "true"
-                is_headless = not sys.stdin.isatty() or is_ci
-                if is_headless:
-                    raise RuntimeError(
-                        "OAuth credentials expired, revoked, or missing, and interactive login flow cannot run "
-                        "in headless/CI environment. Please re-authenticate locally and update repository secrets (TOKEN_DATA)."
-                    )
-
-                print(f"\n[Publisher] Initiating OAuth 2.0 login flow with {self.client_secrets_file}...")
-                print("[Publisher] A browser window will open to authorize YouTube Upload permissions.")
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    self.client_secrets_file,
-                    scopes=SCOPES,
+        if not creds or not creds.valid:
+            if not os.path.exists(self.client_secrets_file):
+                raise FileNotFoundError(
+                    f"OAuth client secret file not found: {self.client_secrets_file}. "
+                    "Please place your Google Cloud client_secret.json (or client_secrets.json) in the project root."
                 )
-                creds = flow.run_local_server(port=0)
+
+            if is_headless:
+                if refresh_error:
+                    raise RuntimeError(
+                        f"AUTHENTICATION FAILED: OAuth refresh token is invalid or expired ({refresh_error}). "
+                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
+                        "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
+                        "and update the TOKEN_JSON secret in your GitHub repository."
+                    )
+                elif token_load_error:
+                    raise RuntimeError(
+                        f"AUTHENTICATION FAILED: OAuth token file is missing or unreadable ({token_load_error}). "
+                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
+                        "Ensure your GitHub repository secret 'TOKEN_JSON' (or 'TOKEN_DATA') is configured with a valid token.json."
+                    )
+                else:
+                    raise RuntimeError(
+                        "AUTHENTICATION FAILED: OAuth credentials are not valid and cannot be refreshed non-interactively. "
+                        "Interactive browser login is disabled in headless/CI mode."
+                    )
+
+            print(f"\n[Publisher] Initiating OAuth 2.0 login flow with {self.client_secrets_file}...")
+            print("[Publisher] A browser window will open to authorize YouTube Upload permissions.")
+            flow = InstalledAppFlow.from_client_secrets_file(
+                self.client_secrets_file,
+                scopes=SCOPES,
+            )
+            creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
 
             # 3. Cache valid credentials for subsequent runs
-            os.makedirs(os.path.dirname(self.token_file), exist_ok=True)
+            os.makedirs(os.path.dirname(self.token_file) or ".", exist_ok=True)
             if self.token_file.endswith(".json"):
                 with open(self.token_file, "w", encoding="utf-8") as token:
                     token.write(creds.to_json())
@@ -403,9 +446,9 @@ if __name__ == "__main__":
             if cid:
                 title_lower = (title or "").lower()
                 url_lower = (url or "").lower()
-                is_donut = any(k in title_lower or k in url_lower for k in ["donut", "drdonut", "dr.donut", "clipz", "clipzzz"])
+                is_donut = (cid == "UCWoPEV_aLs6cwW8WEH2Gu9w") or any(k in title_lower or k in url_lower for k in ["donut", "drdonut", "dr.donut", "clipz", "clipzzz"])
                 if not is_donut and title_lower and "test" not in title_lower and "mock" not in title_lower:
-                    print(f"YOUTUBE CHANNEL MISMATCH: Authenticated channel '{title}' ({url}) does not match expected Donut_Clipz / @dr.donut_clipzzz channel.")
+                    print(f"YOUTUBE CHANNEL MISMATCH: Authenticated channel '{title}' ({url}) with ID '{cid}' does not match expected Donut_Clipz (UCWoPEV_aLs6cwW8WEH2Gu9w) / @dr.donut_clipzzz channel.")
                     sys.exit(1)
 
                 print("==========================================================")

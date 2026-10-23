@@ -101,8 +101,8 @@ jobs:
       - name: Restore Cloud Credentials & Cookies
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CLIENT_SECRETS: ${{ secrets.CLIENT_SECRETS_JSON }}
-          TOKEN_DATA: ${{ secrets.TOKEN_JSON }}
+          CLIENT_SECRETS: ${{ secrets.CLIENT_SECRETS_JSON || secrets.CLIENT_SECRETS || secrets.CLIENT_SECRET_JSON }}
+          TOKEN_DATA: ${{ secrets.TOKEN_JSON || secrets.TOKEN_DATA }}
           COOKIES_DATA: ${{ secrets.COOKIES_TXT }}
         run: |
           echo "GEMINI_API_KEY=$GEMINI_KEY" > .env

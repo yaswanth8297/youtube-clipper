@@ -1367,11 +1367,11 @@ def run_daily_autopilot(
                             print(f"[Autopilot Publishing] Authenticated Channel ID: {auth_channel_id} ('{c_title}')")
                             title_lower = (c_title or "").lower()
                             url_lower = (c_url or "").lower()
-                            is_donut = any(k in title_lower or k in url_lower for k in ["donut", "drdonut", "dr.donut", "clipz", "clipzzz"])
+                            is_donut = (auth_channel_id == "UCWoPEV_aLs6cwW8WEH2Gu9w") or any(k in title_lower or k in url_lower for k in ["donut", "drdonut", "dr.donut", "clipz", "clipzzz"])
                             if not is_donut and title_lower and "test" not in title_lower and "mock" not in title_lower:
                                 raise RuntimeError(
-                                    f"WRONG YOUTUBE CHANNEL: Authenticated channel '{c_title}' ({c_url}) does not match "
-                                    "expected Donut_Clipz / @dr.donut_clipzzz channel."
+                                    f"WRONG YOUTUBE CHANNEL: Authenticated channel '{c_title}' ({c_url}) with ID '{auth_channel_id}' does not match "
+                                    "expected Donut_Clipz (UCWoPEV_aLs6cwW8WEH2Gu9w) / @dr.donut_clipzzz channel."
                                 )
                 except RuntimeError:
                     raise

@@ -117,6 +117,126 @@ class TestPublisher(unittest.TestCase):
         args_pub = parser.parse_args(["--check-now", "--publish"])
         self.assertTrue(args_pub.publish)
 
+    def test_valid_refresh_token_loads_without_browser(self):
+        """Verifies that valid cached credentials load without invoking browser flow."""
+        import tempfile
+        import json
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"token": "fake_token", "refresh_token": "fake_refresh"}, tf)
+            t_path = tf.name
+
+        try:
+            mock_creds = MagicMock()
+            mock_creds.valid = True
+            mock_creds.expired = False
+            mock_creds.refresh_token = "fake_refresh"
+
+            with patch("google.oauth2.credentials.Credentials.from_authorized_user_file", return_value=mock_creds):
+                with patch("googleapiclient.discovery.build"):
+                    with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
+                        pub = YouTubePublisher(client_secrets_file="client_secrets.json", token_file=t_path)
+                        self.assertEqual(pub.credentials, mock_creds)
+                        mock_flow.assert_not_called()
+        finally:
+            if os.path.exists(t_path):
+                os.remove(t_path)
+
+    def test_invalid_or_revoked_refresh_token_fails_cleanly_in_headless_without_webbrowser(self):
+        """Verifies that an invalid/revoked refresh token raises a clear RuntimeError in headless mode without browser invocation."""
+        import tempfile
+        import json
+        from unittest.mock import MagicMock, patch
+        from google.auth.exceptions import RefreshError
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"token": "stale_token", "refresh_token": "revoked_refresh"}, tf)
+            t_path = tf.name
+
+        try:
+            mock_creds = MagicMock()
+            mock_creds.valid = False
+            mock_creds.expired = True
+            mock_creds.refresh_token = "revoked_refresh"
+            mock_creds.refresh.side_effect = RefreshError("invalid_grant: Token has been expired or revoked.")
+
+            with patch.dict(os.environ, {"CI": "true"}):
+                with patch("google.oauth2.credentials.Credentials.from_authorized_user_file", return_value=mock_creds):
+                    with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
+                        with patch("webbrowser.open") as mock_browser:
+                            with self.assertRaises(RuntimeError) as ctx:
+                                YouTubePublisher(client_secrets_file="client_secrets.json", token_file=t_path)
+                            self.assertIn("AUTHENTICATION FAILED", str(ctx.exception))
+                            self.assertIn("TOKEN_JSON", str(ctx.exception))
+                            mock_flow.assert_not_called()
+                            mock_browser.assert_not_called()
+        finally:
+            if os.path.exists(t_path):
+                os.remove(t_path)
+
+    def test_missing_token_json_fails_cleanly_in_headless(self):
+        """Verifies missing token.json in headless mode raises a clear configuration error."""
+        from unittest.mock import patch
+
+        non_existent_token = "non_existent_token_file_xyz.json"
+        with patch.dict(os.environ, {"CI": "true"}):
+            with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
+                with self.assertRaises(RuntimeError) as ctx:
+                    YouTubePublisher(client_secrets_file="client_secrets.json", token_file=non_existent_token)
+                self.assertIn("AUTHENTICATION FAILED", str(ctx.exception))
+                self.assertIn("TOKEN_JSON", str(ctx.exception))
+                mock_flow.assert_not_called()
+
+    def test_malformed_token_or_missing_refresh_token_fails_in_headless(self):
+        """Verifies token lacking refresh_token raises in headless mode without browser invocation."""
+        import tempfile
+        import json
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"token": "stale_token"}, tf)
+            t_path = tf.name
+
+        try:
+            mock_creds = MagicMock()
+            mock_creds.valid = False
+            mock_creds.expired = True
+            mock_creds.refresh_token = None
+
+            with patch.dict(os.environ, {"CI": "true"}):
+                with patch("google.oauth2.credentials.Credentials.from_authorized_user_file", return_value=mock_creds):
+                    with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
+                        with self.assertRaises(RuntimeError) as ctx:
+                            YouTubePublisher(client_secrets_file="client_secrets.json", token_file=t_path)
+                        self.assertIn("AUTHENTICATION FAILED", str(ctx.exception))
+                        mock_flow.assert_not_called()
+        finally:
+            if os.path.exists(t_path):
+                os.remove(t_path)
+
+    def test_channel_verification_donut_clipz_id(self):
+        """Verifies channel ID UCWoPEV_aLs6cwW8WEH2Gu9w is recognized as authentic channel."""
+        from unittest.mock import MagicMock, patch
+
+        mock_creds = MagicMock()
+        mock_creds.valid = True
+        with patch.object(YouTubePublisher, "_authenticate", return_value=mock_creds):
+            with patch("googleapiclient.discovery.build") as mock_build:
+                mock_service = MagicMock()
+                mock_build.return_value = mock_service
+                mock_service.channels.return_value.list.return_value.execute.return_value = {
+                    "items": [{
+                        "id": "UCWoPEV_aLs6cwW8WEH2Gu9w",
+                        "snippet": {"title": "Donut_Clipz", "customUrl": "@dr.donut_clipzzz"}
+                    }]
+                }
+                pub = YouTubePublisher(client_secrets_file="client_secrets.json", token_file="token.json")
+                pub.youtube = mock_service
+                ch = pub.get_authenticated_channel()
+                self.assertEqual(ch["id"], "UCWoPEV_aLs6cwW8WEH2Gu9w")
+                self.assertEqual(ch["title"], "Donut_Clipz")
+
 
 if __name__ == "__main__":
     unittest.main()
