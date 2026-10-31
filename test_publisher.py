@@ -177,16 +177,24 @@ class TestPublisher(unittest.TestCase):
 
     def test_missing_token_json_fails_cleanly_in_headless(self):
         """Verifies missing token.json in headless mode raises a clear configuration error."""
+        import tempfile
         from unittest.mock import patch
 
         non_existent_token = "non_existent_token_file_xyz.json"
-        with patch.dict(os.environ, {"CI": "true"}):
-            with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
-                with self.assertRaises(RuntimeError) as ctx:
-                    YouTubePublisher(client_secrets_file="client_secrets.json", token_file=non_existent_token)
-                self.assertIn("AUTHENTICATION FAILED", str(ctx.exception))
-                self.assertIn("TOKEN_JSON", str(ctx.exception))
-                mock_flow.assert_not_called()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as sf:
+            sf.write('{"installed": {"client_id": "fake", "client_secret": "fake"}}')
+            s_path = sf.name
+        try:
+            with patch.dict(os.environ, {"CI": "true"}):
+                with patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as mock_flow:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        YouTubePublisher(client_secrets_file=s_path, token_file=non_existent_token)
+                    self.assertIn("AUTHENTICATION FAILED", str(ctx.exception))
+                    self.assertIn("TOKEN_JSON", str(ctx.exception))
+                    mock_flow.assert_not_called()
+        finally:
+            if os.path.exists(s_path):
+                os.remove(s_path)
 
     def test_malformed_token_or_missing_refresh_token_fails_in_headless(self):
         """Verifies token lacking refresh_token raises in headless mode without browser invocation."""

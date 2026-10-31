@@ -16,6 +16,12 @@ on:
         required: false
         default: false
         type: boolean
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
 
 concurrency:
   group: production-autopilot
@@ -72,6 +78,7 @@ jobs:
 
           # Ensure the runner uses the current yt-dlp + EJS support.
           pip install --upgrade "yt-dlp[default]"
+          pip install pytest
 
       - name: Verify OpenCV
         run: |
@@ -126,6 +133,48 @@ jobs:
           echo "Cookies file line count:"
           wc -l cookies.txt || true
           
+      - name: Validate OAuth Credentials
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH || 'true' }}
+        run: |
+          echo "=== Validating OAuth Configuration Files Presence ==="
+          IS_PUBLISH_AUTH="false"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$SCHED_VAR" != "false" ]; then
+              IS_PUBLISH_AUTH="true"
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_PUB="$(echo "$INPUT_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            RAW_DRY="$(echo "$INPUT_DRY_RUN" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$RAW_PUB" = "true" ] && [ "$RAW_DRY" = "false" ]; then
+              IS_PUBLISH_AUTH="true"
+            fi
+          fi
+
+          if [ "$IS_PUBLISH_AUTH" = "true" ]; then
+            if [ ! -f client_secrets.json ] || [ ! -s client_secrets.json ]; then
+              echo "::error::YOUTUBE OAUTH CONFIGURATION MISSING: client_secrets.json is missing or empty in repository secrets."
+              exit 1
+            fi
+            if [ ! -f token.json ] || [ ! -s token.json ]; then
+              echo "::error::YOUTUBE OAUTH CONFIGURATION MISSING: token.json is missing or empty in repository secrets."
+              exit 1
+            fi
+            echo "OAuth configuration files validated: client_secrets.json ($(wc -c < client_secrets.json) bytes) and token.json ($(wc -c < token.json) bytes) are present and non-empty."
+          else
+            echo "Safe dry-run / CI event: validating optional OAuth files if provided."
+            if [ -s client_secrets.json ]; then
+              echo "client_secrets.json is present and non-empty ($(wc -c < client_secrets.json) bytes)."
+            fi
+            if [ -s token.json ]; then
+              echo "token.json is present and non-empty ($(wc -c < token.json) bytes)."
+            fi
+          fi
+
       - name: Verify Node and yt-dlp
         run: |
           echo "=== Node version ==="
@@ -151,6 +200,42 @@ jobs:
         run: |
           echo "=== Running Gemini Pre-flight Smoke Test ==="
           python -u gemini_smoke_test.py || echo "Gemini pre-flight check notice; pipeline will proceed in free local scoring mode."
+
+      - name: YouTube OAuth & Channel Smoke Test
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH || 'true' }}
+        run: |
+          IS_PUBLISH_AUTH="false"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$SCHED_VAR" != "false" ]; then
+              IS_PUBLISH_AUTH="true"
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_PUB="$(echo "$INPUT_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            RAW_DRY="$(echo "$INPUT_DRY_RUN" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$RAW_PUB" = "true" ] && [ "$RAW_DRY" = "false" ]; then
+              IS_PUBLISH_AUTH="true"
+            fi
+          fi
+
+          if [ "$IS_PUBLISH_AUTH" = "true" ]; then
+            echo "=== Performing YouTube OAuth & Channel Smoke Test (Read-only) ==="
+            python publisher.py --test-auth
+          else
+            echo "Safe dry-run mode: skipping live YouTube auth smoke test."
+          fi
+
+      - name: Run Test Suite
+        env:
+          GEMINI_ENABLED: "false"
+          KEEP_OUTPUT: "1"
+        run: |
+          echo "=== Running Test Suite (pytest -q) ==="
+          pytest -q
 
       - name: Run Daily Autopilot Pipeline
         env:

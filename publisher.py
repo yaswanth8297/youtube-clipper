@@ -102,8 +102,13 @@ class YouTubePublisher:
         token_load_error = None
         has_refresh_token = False
 
+        stdin_is_tty = False
+        try:
+            stdin_is_tty = bool(sys.stdin and sys.stdin.isatty())
+        except Exception:
+            stdin_is_tty = False
         is_ci = os.environ.get("CI", "").strip().lower() in ("true", "1", "yes") or os.environ.get("GITHUB_ACTIONS") == "true"
-        is_headless = not sys.stdin.isatty() or is_ci or os.environ.get("HEADLESS", "").strip().lower() in ("true", "1", "yes")
+        is_headless = (not stdin_is_tty) or is_ci or os.environ.get("HEADLESS", "").strip().lower() in ("true", "1", "yes")
 
         # 1. Check for cached token file
         if os.path.exists(self.token_file):
@@ -155,6 +160,15 @@ class YouTubePublisher:
                     creds = None
 
         if not creds or not creds.valid:
+            if refresh_error:
+                if is_headless:
+                    raise RuntimeError(
+                        f"AUTHENTICATION FAILED: OAuth refresh token is invalid or expired ({refresh_error}). "
+                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
+                        "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
+                        "and update the TOKEN_JSON secret in your GitHub repository."
+                    )
+
             if not os.path.exists(self.client_secrets_file):
                 raise FileNotFoundError(
                     f"OAuth client secret file not found: {self.client_secrets_file}. "
@@ -162,14 +176,7 @@ class YouTubePublisher:
                 )
 
             if is_headless:
-                if refresh_error:
-                    raise RuntimeError(
-                        f"AUTHENTICATION FAILED: OAuth refresh token is invalid or expired ({refresh_error}). "
-                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
-                        "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
-                        "and update the TOKEN_JSON secret in your GitHub repository."
-                    )
-                elif token_load_error:
+                if token_load_error:
                     raise RuntimeError(
                         f"AUTHENTICATION FAILED: OAuth token file is missing or unreadable ({token_load_error}). "
                         "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
