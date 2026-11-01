@@ -2,8 +2,7 @@ name: Daily DrDonut Shorts Pipeline
 
 on:
   schedule:
-    # Daily scheduled production run at 12:00 UTC (17:30 / 18:00 local)
-    - cron: '0 12 * * *'
+    - cron: '30 3 * * *'
   workflow_dispatch:
     inputs:
       publish:
@@ -125,26 +124,34 @@ jobs:
           echo "DAILY_MIN_UPLOADS=3" >> .env
           echo "DAILY_UPLOAD_TARGET=5" >> .env
           echo "DAILY_MAX_UPLOADS=5" >> .env
-          echo "$CLIENT_SECRETS" > client_secrets.json
-          echo "$TOKEN_DATA" > token.json
-          echo "$COOKIES_DATA" > cookies.txt
+          if [ -n "$CLIENT_SECRETS" ]; then
+            printf "%s\n" "$CLIENT_SECRETS" > client_secrets.json
+            cp client_secrets.json client_secret.json 2>/dev/null || true
+          fi
+          if [ -n "$TOKEN_DATA" ]; then
+            printf "%s\n" "$TOKEN_DATA" > token.json
+          fi
+          if [ -n "$COOKIES_DATA" ]; then
+            printf "%s\n" "$COOKIES_DATA" > cookies.txt
+          fi
           
           # Debug check: verify cookies.txt size on runner
           echo "Cookies file line count:"
           wc -l cookies.txt || true
           
-      - name: Validate OAuth Credentials
+      - name: Safe OAuth Credentials Diagnostic Check
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish }}
           INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
-          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH || 'true' }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH }}
+          VAR_ENABLE_PRODUCTION_PUBLISH: ${{ vars.ENABLE_PRODUCTION_PUBLISH }}
         run: |
-          echo "=== Validating OAuth Configuration Files Presence ==="
           IS_PUBLISH_AUTH="false"
           if [ "$EVENT_NAME" = "schedule" ]; then
             SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
-            if [ "$SCHED_VAR" != "false" ]; then
+            PROD_VAR="$(echo "$VAR_ENABLE_PRODUCTION_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
+            if [ "$SCHED_VAR" = "true" ] || [ "$PROD_VAR" = "true" ]; then
               IS_PUBLISH_AUTH="true"
             fi
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -156,23 +163,10 @@ jobs:
           fi
 
           if [ "$IS_PUBLISH_AUTH" = "true" ]; then
-            if [ ! -f client_secrets.json ] || [ ! -s client_secrets.json ]; then
-              echo "::error::YOUTUBE OAUTH CONFIGURATION MISSING: client_secrets.json is missing or empty in repository secrets."
-              exit 1
-            fi
-            if [ ! -f token.json ] || [ ! -s token.json ]; then
-              echo "::error::YOUTUBE OAUTH CONFIGURATION MISSING: token.json is missing or empty in repository secrets."
-              exit 1
-            fi
-            echo "OAuth configuration files validated: client_secrets.json ($(wc -c < client_secrets.json) bytes) and token.json ($(wc -c < token.json) bytes) are present and non-empty."
+            python -u diagnose_oauth.py
           else
-            echo "Safe dry-run / CI event: validating optional OAuth files if provided."
-            if [ -s client_secrets.json ]; then
-              echo "client_secrets.json is present and non-empty ($(wc -c < client_secrets.json) bytes)."
-            fi
-            if [ -s token.json ]; then
-              echo "token.json is present and non-empty ($(wc -c < token.json) bytes)."
-            fi
+            echo "Safe dry-run / non-publishing event: running safe OAuth diagnostic probe."
+            python -u diagnose_oauth.py || echo "Notice: OAuth files incomplete for dry-run event; safe execution will continue."
           fi
 
       - name: Verify Node and yt-dlp
@@ -242,12 +236,17 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish }}
           INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
-          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH || 'true' }}
+          VAR_ENABLE_SCHEDULED_PUBLISH: ${{ vars.ENABLE_SCHEDULED_PUBLISH }}
           VAR_ENABLE_PRODUCTION_PUBLISH: ${{ vars.ENABLE_PRODUCTION_PUBLISH }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
           GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED || 'false' }}
           GEMINI_MAX_PER_RUN: ${{ vars.GEMINI_MAX_PER_RUN || '3' }}
           CAND_LIMIT_INPUT: ${{ vars.MAX_CANDIDATES_TO_EVALUATE }}
+          R2_ENDPOINT_URL: ${{ secrets.BACKUP_STORAGE_ENDPOINT || vars.BACKUP_STORAGE_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.BACKUP_STORAGE_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_STORAGE_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.BACKUP_STORAGE_BUCKET || secrets.BACKUP_STORAGE_BUCKET }}
+          R2_REGION: ${{ vars.BACKUP_STORAGE_REGION || 'auto' }}
         run: |
           echo "=== Python version ==="
           python --version
@@ -297,12 +296,13 @@ jobs:
           elif [ "$EVENT_NAME" = "schedule" ]; then
             SCHED_VAR="$(echo "$VAR_ENABLE_SCHEDULED_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
             PROD_VAR="$(echo "$VAR_ENABLE_PRODUCTION_PUBLISH" | tr '[:upper:]' '[:lower:]' | xargs)"
-            if [ "$SCHED_VAR" = "false" ]; then
-              echo "::error::Scheduled cron publishing was explicitly disabled via ENABLE_SCHEDULED_PUBLISH=false. Scheduled run will NOT silently execute in dry-run mode."
-              exit 1
+            if [ "$SCHED_VAR" = "true" ] || [ "$PROD_VAR" = "true" ]; then
+              echo "Scheduled workflow has explicit repository variable authorization for production publishing."
+              PUBLISH_OPT_IN="true"
+            else
+              echo "::warning::Scheduled workflow missing explicit ENABLE_SCHEDULED_PUBLISH=true. Failing closed: publishing is DISABLED."
+              PUBLISH_OPT_IN="false"
             fi
-            echo "Scheduled workflow has automatic repository authorization for production publishing."
-            PUBLISH_OPT_IN="true"
           else
             echo "Event '$EVENT_NAME' strictly defaults to safe dry-run mode."
           fi
@@ -383,6 +383,9 @@ jobs:
           if [ -f learning_database.json ]; then
             git add learning_database.json
           fi
+          if [ -f reserve_queue.json ]; then
+            git add reserve_queue.json
+          fi
 
           if git diff --cached --quiet; then
             echo "No processed stream or learning state changes to commit."
@@ -400,3 +403,14 @@ jobs:
             git push origin HEAD:main
             echo "State successfully pushed to main."
           fi
+
+      - name: Cleanup Uploaded R2 Video Backups
+        if: success()
+        env:
+          R2_ENDPOINT_URL: ${{ secrets.BACKUP_STORAGE_ENDPOINT || vars.BACKUP_STORAGE_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.BACKUP_STORAGE_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_STORAGE_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.BACKUP_STORAGE_BUCKET || secrets.BACKUP_STORAGE_BUCKET }}
+          R2_REGION: ${{ vars.BACKUP_STORAGE_REGION || 'auto' }}
+        run: |
+          python -u -c "import backup_storage; backup_storage.cleanup_uploaded_storage_backups_cli()"

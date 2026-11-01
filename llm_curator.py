@@ -27,7 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from channel_profile import load_channel_profile
 from quality_gate import QualityGate
-from title_generator import generate_heuristic_titles, select_best_title
+from title_generator import generate_heuristic_titles, select_best_title, load_historical_uploaded_titles
 from viral_detector import (
     calculate_heuristic_viral_score,
     evaluate_opening_candidates,
@@ -1204,7 +1204,7 @@ def evaluate_and_refine_candidates(
 
     # Step 1: ITERATIVE LOCAL SCORING for prioritized candidates
     locally_evaluated: List[Dict[str, Any]] = []
-    used_batch_titles: List[str] = []
+    used_batch_titles: List[str] = list(load_historical_uploaded_titles())
     qualifying_count = 0
 
     for cand in valid_candidates:

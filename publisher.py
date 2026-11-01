@@ -15,6 +15,24 @@ SCOPES = [
 ]
 
 
+def is_headless() -> bool:
+    """Returns True if running in a non-interactive, CI, or headless environment."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return True
+    if os.environ.get("CI", "").strip().lower() in ("true", "1", "yes"):
+        return True
+    if os.environ.get("HEADLESS", "").strip().lower() in ("true", "1", "yes"):
+        return True
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return True
+    except Exception:
+        return True
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+        return True
+    return False
+
+
 def format_short_title(raw_title: str, max_length: int = 100) -> str:
     """Formats title ensuring '#Shorts' is included and length <= max_length."""
     clean = raw_title.strip()
@@ -71,6 +89,7 @@ class YouTubePublisher:
         self,
         client_secrets_file: str = "client_secret.json",
         token_file: str = "token.json",
+        interactive: bool = False,
     ):
         # Auto-detect client secrets file if alternative standard name exists
         resolved_secrets = client_secrets_file
@@ -93,53 +112,109 @@ class YouTubePublisher:
         self.client_secrets_file = os.path.abspath(resolved_secrets)
         self.token_file = os.path.abspath(resolved_token)
         self._last_upload_time = 0.0
-        self.credentials = self._authenticate()
+        self.credentials = self._authenticate(interactive=interactive)
         self.youtube = build("youtube", "v3", credentials=self.credentials)
 
-    def _authenticate(self):
-        """Loads cached OAuth credentials or initiates browser authorization."""
-        creds = None
-        token_load_error = None
+    def _authenticate(self, interactive: bool = False):
+        """Loads cached OAuth credentials or initiates browser authorization if interactive.
+
+        Never attempts interactive or browser authorization in headless or CI environments.
+        """
+        headless = is_headless()
+
+        # Enforce headless mode safety: interactive flow strictly disabled
+        if headless and interactive:
+            raise RuntimeError(
+                "AUTHENTICATION FAILED: Interactive OAuth browser login is not supported "
+                "in headless / GitHub Actions environments. Please run 'python authenticate_youtube.py' "
+                "locally on a desktop machine to generate a valid token."
+            )
+
+        # 0. Client secrets file MUST exist
+        if not os.path.exists(self.client_secrets_file):
+            raise FileNotFoundError(
+                f"OAuth client secret file not found: {self.client_secrets_file}. "
+                "Ensure client_secret.json or client_secrets.json is present."
+            )
+
+        # 1. In headless mode, token file MUST exist and be non-empty
+        if not os.path.exists(self.token_file) or os.path.getsize(self.token_file) == 0:
+            if headless:
+                raise RuntimeError(
+                    f"AUTHENTICATION FAILED: OAuth token file is missing or empty ({self.token_file}). "
+                    "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
+                    "Ensure your GitHub repository secret 'TOKEN_JSON' is configured with a valid token.json."
+                )
+            elif not interactive:
+                raise RuntimeError(
+                    f"OAuth token file not found: {self.token_file}. "
+                    "Run with interactive authorization or execute 'python authenticate_youtube.py' locally."
+                )
+
+        # 2. Validate token structure, refresh_token, and upload scope
+        raw_data = None
         has_refresh_token = False
+        if os.path.exists(self.token_file) and os.path.getsize(self.token_file) > 0:
+            if self.token_file.endswith(".json"):
+                try:
+                    import json
+                    with open(self.token_file, "r", encoding="utf-8") as f:
+                        raw_data = json.load(f)
+                    if isinstance(raw_data, dict):
+                        rt = raw_data.get("refresh_token")
+                        has_refresh_token = bool(isinstance(rt, str) and rt.strip())
+                except Exception as e:
+                    if headless:
+                        raise RuntimeError(
+                            f"AUTHENTICATION FAILED: OAuth token file is corrupted or invalid JSON ({e}). "
+                            "Browser-based interactive authorization cannot run in headless/GitHub Actions environment."
+                        )
 
-        stdin_is_tty = False
-        try:
-            stdin_is_tty = bool(sys.stdin and sys.stdin.isatty())
-        except Exception:
-            stdin_is_tty = False
-        is_ci = os.environ.get("CI", "").strip().lower() in ("true", "1", "yes") or os.environ.get("GITHUB_ACTIONS") == "true"
-        is_headless = (not stdin_is_tty) or is_ci or os.environ.get("HEADLESS", "").strip().lower() in ("true", "1", "yes")
+            # Check refresh_token presence in headless mode
+            if headless and not has_refresh_token:
+                raise RuntimeError(
+                    "AUTHENTICATION FAILED: OAuth token contains no 'refresh_token'. "
+                    "A persistent refresh token is strictly required for headless / automated publishing. "
+                    "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
+                    "and update the TOKEN_JSON secret in your GitHub repository."
+                )
 
-        # 1. Check for cached token file
-        if os.path.exists(self.token_file):
+            # Check scopes
+            if isinstance(raw_data, dict) and "scopes" in raw_data:
+                raw_scopes = raw_data.get("scopes")
+                if isinstance(raw_scopes, str):
+                    token_scopes = raw_scopes.split()
+                elif isinstance(raw_scopes, list):
+                    token_scopes = [str(s) for s in raw_scopes]
+                else:
+                    token_scopes = []
+                if "https://www.googleapis.com/auth/youtube.upload" not in token_scopes:
+                    raise RuntimeError(
+                        "AUTHENTICATION FAILED: OAuth token does not grant the required YouTube upload scope "
+                        "('https://www.googleapis.com/auth/youtube.upload'). "
+                        "Please regenerate token.json locally using 'python authenticate_youtube.py' "
+                        "with upload permissions and update the TOKEN_JSON secret in GitHub."
+                    )
+
+        # 3. Load credentials from file
+        creds = None
+        if os.path.exists(self.token_file) and os.path.getsize(self.token_file) > 0:
             try:
                 if self.token_file.endswith(".json"):
                     from google.oauth2.credentials import Credentials
-                    try:
-                        import json
-                        with open(self.token_file, "r", encoding="utf-8") as f:
-                            raw_data = json.load(f)
-                            if isinstance(raw_data, dict):
-                                has_refresh_token = bool(raw_data.get("refresh_token"))
-                    except Exception:
-                        pass
                     creds = Credentials.from_authorized_user_file(self.token_file, SCOPES)
                 else:
                     with open(self.token_file, "rb") as token:
                         creds = pickle.load(token)
-                    has_refresh_token = bool(getattr(creds, "refresh_token", None))
             except Exception as e:
-                token_load_error = e
-                print(f"[Publisher] Warning: Failed to load cached token from {self.token_file}: {e}")
+                if headless:
+                    raise RuntimeError(f"AUTHENTICATION FAILED: Failed to load credentials from {self.token_file}: {e}")
                 creds = None
-        else:
-            token_load_error = FileNotFoundError(f"OAuth token file not found: {self.token_file}")
 
-        # 2. Refresh expired token or run new authorization flow
-        refresh_error = None
+        # 4. Refresh token if expired or invalid
         if creds:
-            if not creds.valid:
-                if creds.expired and creds.refresh_token:
+            if not creds.valid or creds.expired:
+                if creds.refresh_token:
                     print("[Publisher] Refreshing expired OAuth 2.0 access token via refresh_token...")
                     try:
                         creds.refresh(Request())
@@ -151,42 +226,44 @@ class YouTubePublisher:
                         except Exception:
                             pass
                     except Exception as e:
-                        refresh_error = e
-                        print(f"[Publisher] Token refresh failed ({e}).")
+                        err_str = str(e)
+                        print(f"[Publisher] Token refresh failed ({err_str}).")
+                        if headless:
+                            raise RuntimeError(
+                                f"AUTHENTICATION FAILED: OAuth refresh token is invalid or expired ({err_str}). "
+                                "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
+                                "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
+                                "and update the TOKEN_JSON secret in your GitHub repository."
+                            )
                         creds = None
-                elif not creds.refresh_token:
-                    refresh_error = ValueError("OAuth token file is expired and contains no 'refresh_token'.")
-                    print("[Publisher] Token expired and lacks a refresh_token.")
+                else:
+                    if headless:
+                        raise RuntimeError(
+                            "AUTHENTICATION FAILED: OAuth token is expired and contains no 'refresh_token'. "
+                            "Browser-based interactive authorization cannot run in headless/GitHub Actions environment."
+                        )
                     creds = None
 
+        # 5. Handle missing or invalid creds
         if not creds or not creds.valid:
-            if refresh_error:
-                if is_headless:
-                    raise RuntimeError(
-                        f"AUTHENTICATION FAILED: OAuth refresh token is invalid or expired ({refresh_error}). "
-                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
-                        "Please generate a fresh token.json on your local machine using 'python authenticate_youtube.py' "
-                        "and update the TOKEN_JSON secret in your GitHub repository."
-                    )
+            if headless:
+                raise RuntimeError(
+                    "AUTHENTICATION FAILED: Valid OAuth credentials could not be established in headless mode. "
+                    "Browser-based interactive authorization is strictly disabled in headless/CI environments. "
+                    "Please configure valid CLIENT_SECRETS_JSON and TOKEN_JSON in GitHub repository secrets."
+                )
+
+            if not interactive:
+                raise RuntimeError(
+                    "OAuth credentials are not valid and interactive login was not requested. "
+                    "Run with --authenticate-interactive or execute 'python authenticate_youtube.py'."
+                )
 
             if not os.path.exists(self.client_secrets_file):
                 raise FileNotFoundError(
                     f"OAuth client secret file not found: {self.client_secrets_file}. "
-                    "Please place your Google Cloud client_secret.json (or client_secrets.json) in the project root."
+                    "Please place your Google Cloud client_secret.json in the project root."
                 )
-
-            if is_headless:
-                if token_load_error:
-                    raise RuntimeError(
-                        f"AUTHENTICATION FAILED: OAuth token file is missing or unreadable ({token_load_error}). "
-                        "Browser-based interactive authorization cannot run in headless/GitHub Actions environment. "
-                        "Ensure your GitHub repository secret 'TOKEN_JSON' (or 'TOKEN_DATA') is configured with a valid token.json."
-                    )
-                else:
-                    raise RuntimeError(
-                        "AUTHENTICATION FAILED: OAuth credentials are not valid and cannot be refreshed non-interactively. "
-                        "Interactive browser login is disabled in headless/CI mode."
-                    )
 
             print(f"\n[Publisher] Initiating OAuth 2.0 login flow with {self.client_secrets_file}...")
             print("[Publisher] A browser window will open to authorize YouTube Upload permissions.")
@@ -196,7 +273,6 @@ class YouTubePublisher:
             )
             creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
 
-            # 3. Cache valid credentials for subsequent runs
             os.makedirs(os.path.dirname(self.token_file) or ".", exist_ok=True)
             if self.token_file.endswith(".json"):
                 with open(self.token_file, "w", encoding="utf-8") as token:
@@ -209,7 +285,7 @@ class YouTubePublisher:
         return creds
 
     def get_authenticated_channel(self) -> Dict[str, str]:
-        """Queries and returns the authenticated channel metadata."""
+        """Queries and returns the authenticated channel metadata. Raises RuntimeError on authentication failure."""
         try:
             resp = cast(Any, self.youtube).channels().list(mine=True, part="snippet").execute()
             items = resp.get("items", [])
@@ -220,29 +296,49 @@ class YouTubePublisher:
                     "title": ch.get("snippet", {}).get("title", ""),
                     "custom_url": ch.get("snippet", {}).get("customUrl", ""),
                 }
+            raise RuntimeError("YouTube API channels query returned no channel items for the authenticated user.")
         except Exception as e:
+            err_str = str(e).lower()
+            if any(k in err_str for k in ("invalid_grant", "revoked", "expired", "401", "unauthorized", "invalid_client", "credentials")):
+                raise RuntimeError(f"AUTHENTICATION FAILED during YouTube API channel verification: {e}")
             print(f"[Publisher] Channel verification check notice: {e}")
-        return {"id": "", "title": "", "custom_url": ""}
+            raise
 
-    def check_duplicate_upload(self, title: str) -> bool:
-        """Checks if a video with the same title already exists in recent channel uploads."""
+    def find_recent_upload_by_title(self, title: str) -> Optional[Dict[str, Any]]:
+        """Queries the channel's recent uploads playlist to check if a video with matching title exists.
+        
+        Returns the video metadata dict if found, else None.
+        """
         try:
             ch_resp = cast(Any, self.youtube).channels().list(mine=True, part="contentDetails").execute()
             items = ch_resp.get("items", [])
             if not items:
-                return False
+                return None
             uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
             pl_resp = cast(Any, self.youtube).playlistItems().list(
                 playlistId=uploads_id, part="snippet", maxResults=25
             ).execute()
             clean_target = format_short_title(title).lower().strip()
             for p_item in pl_resp.get("items", []):
-                existing_title = p_item.get("snippet", {}).get("title", "").lower().strip()
+                snippet = p_item.get("snippet", {})
+                existing_title = snippet.get("title", "").lower().strip()
                 if clean_target == existing_title:
-                    return True
+                    vid_id = snippet.get("resourceId", {}).get("videoId")
+                    if vid_id:
+                        return {
+                            "id": vid_id,
+                            "video_id": vid_id,
+                            "title": snippet.get("title"),
+                            "channel_id": snippet.get("channelId"),
+                            "channel_title": snippet.get("channelTitle"),
+                        }
         except Exception as e:
-            print(f"[Publisher] Warning checking duplicate upload: {e}")
-        return False
+            print(f"[Publisher] Notice checking recent uploads by title: {e}")
+        return None
+
+    def check_duplicate_upload(self, title: str) -> bool:
+        """Checks if a video with the same title already exists in recent channel uploads."""
+        return self.find_recent_upload_by_title(title) is not None
 
     def upload_short(
         self,
@@ -353,11 +449,42 @@ class YouTubePublisher:
 
         print("Calling YouTube API...")
         response = None
+        error_count = 0
+        max_upload_retries = 3
         while response is None:
-            status, response = request.next_chunk()
-            if status:
-                progress = int(status.progress() * 100)
-                print(f"  * Upload progress: {progress}%")
+            try:
+                status, response = request.next_chunk()
+                if status:
+                    progress = int(status.progress() * 100)
+                    print(f"  * Upload progress: {progress}%")
+                error_count = 0
+            except Exception as ex:
+                ex_str = str(ex).lower()
+                # Fast fail for non-retriable auth errors
+                if any(k in ex_str for k in ("invalid_grant", "revoked", "expired", "401", "unauthorized", "invalid_client")):
+                    print(f"  * Permanent OAuth authorization failure during upload ({ex}). Aborting retries.")
+                    raise RuntimeError(f"Permanent OAuth authorization failure during upload: {ex}")
+
+                # Check if the upload actually succeeded remotely despite network interruption
+                recovery = self.find_recent_upload_by_title(final_title)
+                if recovery and recovery.get("video_id"):
+                    print(f"  * Upload Recovery: Video '{final_title}' was successfully registered on YouTube ({recovery['video_id']}) despite error!")
+                    response = {"id": recovery["video_id"]}
+                    break
+
+                error_count += 1
+                if error_count > max_upload_retries:
+                    # Final check before failing
+                    recovery = self.find_recent_upload_by_title(final_title)
+                    if recovery and recovery.get("video_id"):
+                        print(f"  * Upload Recovery: Video '{final_title}' found on channel ({recovery['video_id']})!")
+                        response = {"id": recovery["video_id"]}
+                        break
+                    print(f"  * Upload chunk failed after {max_upload_retries} retries: {ex}")
+                    raise
+                backoff_wait = 2 ** error_count
+                print(f"  * Temporary upload network error ({ex}). Retrying chunk in {backoff_wait}s (attempt {error_count}/{max_upload_retries})...")
+                time.sleep(backoff_wait)
 
         video_id = response.get("id")
         self._last_upload_time = time.time()
@@ -435,10 +562,21 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="YouTube Publisher Diagnostics and Production Uploader")
     parser.add_argument("--test-auth", action="store_true", help="Smoke test OAuth credentials against YouTube Data API without uploading")
+    parser.add_argument("--authenticate-interactive", action="store_true", help="Initiate local interactive browser login to generate a fresh token.json")
     parser.add_argument("--video", type=str, help="Path to video file to publish")
     parser.add_argument("--title", type=str, default="DrDonut Highlight #Shorts", help="Title of the Short")
     parser.add_argument("--privacy", type=str, default="public", choices=["public", "unlisted", "private"], help="Privacy visibility")
     args = parser.parse_args()
+
+    if args.authenticate_interactive:
+        if is_headless():
+            print("ERROR: Interactive authentication cannot run in a headless or CI environment.")
+            sys.exit(1)
+        print("\n[OAuth] Starting interactive local authentication...")
+        pub = YouTubePublisher(interactive=True)
+        ch = pub.get_authenticated_channel()
+        print(f"[SUCCESS] Authenticated Channel: {ch.get('title')} ({ch.get('id')})")
+        sys.exit(0)
 
     if args.test_auth:
         print("\n" + "=" * 80)

@@ -705,7 +705,8 @@ def run_pipeline(
 
     # When render_shorts is False (e.g. daily autopilot candidate discovery), return all qualifying candidates
     # up to cand_eval_limit so that daily_autopilot has both primary picks and a resilient backup pool.
-    curation_top_k = cand_eval_limit if not render_shorts else max_shorts
+    # When render_shorts is True, curate enough candidates to retain a backup pool (min 5).
+    curation_top_k = cand_eval_limit if not render_shorts else max(max_shorts, 5)
 
     t_llm0 = time.time()
     try:
@@ -898,6 +899,8 @@ def run_pipeline(
         "candidates": all_candidates,
         "candidates_to_evaluate": candidates_to_evaluate,
         "curated_candidates": curated_candidates,
+        "primary_candidates": curated_candidates[:max_shorts],
+        "backup_candidates": curated_candidates[max_shorts:],
         "rendered_shorts": rendered_shorts,
         "rendered_items": rendered_items,
         "rejected_items": rejected_items,

@@ -34,6 +34,12 @@ TOKEN_FILE = "token.json"
 
 
 def authenticate() -> int:
+    from publisher import is_headless
+    if is_headless():
+        print("[ERROR] Cannot run interactive browser authorization in a headless or CI environment.")
+        print("Please run this script on your local desktop machine where a web browser is available.")
+        return 1
+
     # 1. Verify existence of client_secret.json
     if not os.path.exists(CLIENT_SECRET_FILE):
         # Check alternative standard name

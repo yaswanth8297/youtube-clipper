@@ -23,6 +23,31 @@ from channel_profile import PROFILE_FILE, load_channel_profile, save_channel_pro
 LEARNING_DB_FILE = "learning_database.json"
 PERFORMANCE_CACHE_FILE = "channel_performance.json"
 CHANNEL_HANDLE = "@dr.donut_clipzzz"
+COOKIE_FILE = "cookies.txt"
+
+
+def get_feedback_ydl_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Generates hardened yt-dlp options for channel feedback metrics."""
+    opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["ios", "android", "mweb", "web"],
+                "player_skip": ["webpage", "configs"],
+            }
+        },
+        "js_runtimes": {
+            "node": {}
+        },
+    }
+    if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
+        opts["cookiefile"] = COOKIE_FILE
+    if extra_opts:
+        opts.update(extra_opts)
+    return opts
 
 
 def load_learning_db(filepath: str = LEARNING_DB_FILE) -> Dict[str, Any]:
@@ -70,16 +95,10 @@ def sync_channel_learning_loop(
     db = load_learning_db()
     profile = load_channel_profile()
 
-    ydl_opts = {
+    ydl_opts = get_feedback_ydl_opts({
         "extract_flat": True,
-        "quiet": True,
         "playlist_items": f"1-{max_items}",
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios"],
-            }
-        },
-    }
+    })
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -101,16 +120,7 @@ def sync_channel_learning_loop(
     items_to_inspect = entries[:12]
     print(f"  * Polling detailed metrics for {len(items_to_inspect)} recent Shorts...")
 
-    detail_ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "mweb", "web"],
-            }
-        },
-    }
+    detail_ydl_opts = get_feedback_ydl_opts()
 
     for entry in items_to_inspect:
         if not entry:

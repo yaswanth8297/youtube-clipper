@@ -152,7 +152,7 @@ class TestCandidateEvaluationExpansion(unittest.TestCase):
                     "timings": {},
                 }
                 # Call with custom candidate limit 25
-                run_daily_autopilot(publish=False, max_candidates_to_evaluate=25)
+                run_daily_autopilot(publish=False, max_candidates_to_evaluate=25, reserve_queue_file=None)
                 mock_run_pipe.assert_called_once()
                 self.assertEqual(mock_run_pipe.call_args[1]["max_candidates_to_evaluate"], 25)
                 self.assertEqual(mock_run_pipe.call_args[1]["min_qualifying_shorts"], 3)
@@ -226,6 +226,7 @@ class TestAdaptiveRecoveryAndFailover(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
         self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+        self.reserve_file = os.path.join(self.tmpdir.name, "test_reserve_queue.json")
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -431,6 +432,16 @@ class TestHonestShortfallReporting(unittest.TestCase):
     the shortfall is reported honestly without manufacturing weak clips.
     """
 
+    def setUp(self):
+        import tempfile
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
+        self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+        self.reserve_file = os.path.join(self.tmpdir.name, "test_reserve_queue.json")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
     def test_shortfall_reported_honestly_when_only_two_qualify(self):
         cands = [
             {
@@ -465,9 +476,10 @@ class TestHonestShortfallReporting(unittest.TestCase):
         self.assertEqual(len(selected), 2)
         self.assertLess(len(selected), DAILY_MIN_UPLOADS)
 
+    @patch("daily_autopilot.render_curated_short")
     @patch("daily_autopilot.fetch_eligible_sources")
     @patch("daily_autopilot.run_pipeline")
-    def test_zero_qualifying_does_not_mark_processed(self, mock_pipeline, mock_fetch):
+    def test_zero_qualifying_does_not_mark_processed(self, mock_pipeline, mock_fetch, mock_render):
         mock_fetch.return_value = [{"video_id": "weak_stream", "url": "https://youtu.be/weak_stream", "title": "Weak"}]
         mock_pipeline.return_value = {
             "candidates": [{"viral_score": 50.0, "standalone_score": 4.0}],
@@ -476,10 +488,40 @@ class TestHonestShortfallReporting(unittest.TestCase):
             "timings": {},
         }
         with patch("daily_autopilot.record_processed_id") as mock_record:
-            res = run_daily_autopilot(publish=True)
+            res = run_daily_autopilot(
+                publish=True,
+                state_file=self.state_file,
+                uploaded_clips_file=self.clips_file,
+                reserve_queue_file=self.reserve_file,
+            )
             self.assertEqual(res["status"], "no_shorts_published")
             self.assertEqual(res["uploaded_count"], 0)
             mock_record.assert_not_called()
+            mock_render.assert_not_called()
+
+    @patch("daily_autopilot.render_curated_short")
+    @patch("daily_autopilot.fetch_eligible_sources")
+    @patch("daily_autopilot.run_pipeline")
+    def test_empty_reserve_queue_does_not_trigger_rendering(self, mock_pipeline, mock_fetch, mock_render):
+        import json
+        with open(self.reserve_file, "w", encoding="utf-8") as f:
+            json.dump([], f)
+        mock_fetch.return_value = [{"video_id": "weak_stream", "url": "https://youtu.be/weak_stream", "title": "Weak"}]
+        mock_pipeline.return_value = {
+            "candidates": [],
+            "curated_candidates": [],
+            "metadata": {"duration": 1800.0},
+            "timings": {},
+        }
+        res = run_daily_autopilot(
+            publish=True,
+            state_file=self.state_file,
+            uploaded_clips_file=self.clips_file,
+            reserve_queue_file=self.reserve_file,
+        )
+        self.assertEqual(res["status"], "no_shorts_published")
+        self.assertEqual(res["uploaded_count"], 0)
+        mock_render.assert_not_called()
 
 
 class TestAutopilotProductionFixes(unittest.TestCase):
@@ -495,6 +537,7 @@ class TestAutopilotProductionFixes(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
         self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+        self.reserve_file = os.path.join(self.tmpdir.name, "test_reserve_queue.json")
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -587,6 +630,7 @@ class TestAutopilotProductionFixes(unittest.TestCase):
                                     max_shorts=5,
                                     state_file=self.state_file,
                                     uploaded_clips_file=self.clips_file,
+                                    reserve_queue_file=self.reserve_file,
                                     upload_cooldown=0,
                                 )
 
@@ -757,6 +801,7 @@ class TestProductionPipelineVerification(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.state_file = os.path.join(self.tmpdir.name, "test_processed.txt")
         self.clips_file = os.path.join(self.tmpdir.name, "test_uploaded_clips.json")
+        self.reserve_file = os.path.join(self.tmpdir.name, "test_reserve_queue.json")
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -914,13 +959,15 @@ class TestProductionPipelineVerification(unittest.TestCase):
                                 self.assertNotIn("test_src", load_processed_ids(txt_file=self.state_file))
 
     # Req 10: Zero qualifying candidates does not mark source processed
-    def test_zero_qualifying_candidates_does_not_mark_source_processed(self):
+    @patch("daily_autopilot.render_curated_short")
+    def test_zero_qualifying_candidates_does_not_mark_source_processed(self, mock_render):
         mock_source = [{"video_id": "test_src", "url": "https://youtu.be/test_src", "title": "Test Stream"}]
         with patch("daily_autopilot.fetch_eligible_sources", return_value=mock_source):
             with patch("daily_autopilot.run_pipeline") as mock_pipe:
                 mock_pipe.return_value = {"candidates": [], "curated_candidates": [], "metadata": {"duration": 3600.0}, "timings": {}}
-                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file)
+                res = run_daily_autopilot(publish=True, max_shorts=5, state_file=self.state_file, uploaded_clips_file=self.clips_file, reserve_queue_file=self.reserve_file)
                 self.assertEqual(res["verified_uploaded"], 0)
+                mock_render.assert_not_called()
                 from daily_autopilot import load_processed_ids
                 self.assertNotIn("test_src", load_processed_ids(txt_file=self.state_file))
 

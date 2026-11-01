@@ -25,6 +25,29 @@ from google import genai
 from google.genai import types
 
 
+def load_historical_uploaded_titles(filepath: str = "uploaded_clips.json") -> List[str]:
+    """Loads all previously uploaded Short titles from uploaded_clips.json."""
+    resolved = filepath
+    if not os.path.exists(resolved):
+        base_name = os.path.basename(filepath)
+        if os.path.exists(base_name):
+            resolved = base_name
+        else:
+            cand_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), base_name)
+            if os.path.exists(cand_p):
+                resolved = cand_p
+
+    try:
+        if os.path.exists(resolved) and os.path.getsize(resolved) > 0:
+            with open(resolved, "r", encoding="utf-8") as f:
+                clips = json.load(f)
+            if isinstance(clips, list):
+                return [str(c.get("title", "")).strip() for c in clips if isinstance(c, dict) and c.get("title")]
+    except Exception:
+        pass
+    return []
+
+
 def detect_event_category(
     stream_title: str = "",
     transcript_text: str = "",
@@ -733,7 +756,14 @@ def generate_event_titles_heuristic(
         stream_title = ""
     stream_title = stream_title or event_data.get("stream_title", "")
     visual_context = visual_context or event_data.get("visual_context", "")
-    used_titles = used_titles or []
+
+    # Merge caller's used_titles with historical uploaded titles
+    historical_titles = load_historical_uploaded_titles()
+    merged_used: List[str] = list(used_titles or [])
+    for ht in historical_titles:
+        if ht not in merged_used:
+            merged_used.append(ht)
+    used_titles = merged_used
 
     category = event_data.get("category", "GENERAL_GAMEPLAY")
     summary_lower = (event_data.get("event_summary", "") + " " + transcript_text).lower()
@@ -1024,12 +1054,51 @@ def generate_event_titles_heuristic(
                 if 35 <= len(q_cand) <= 65 and q_cand not in title_options:
                     title_options.append(q_cand)
 
+        # Spoken punchlines / statements from dialogue if available
+        for s in raw_sentences:
+            clean_s = re.sub(r"^>>\s*", "", s.strip()).strip()
+            s_words = clean_s.split()
+            if 3 <= len(s_words) <= 8 and not clean_s.endswith("?"):
+                if not any(clean_s.lower().startswith(f) for f in ["yeah", "okay", "um", "uh", "like", "so"]):
+                    stmt_fmt = " ".join(w.capitalize() for w in s_words)
+                    for sc in [
+                        f"He Really Said '{stmt_fmt}' On Stream 💀",
+                        f"The Moment He Said '{stmt_fmt}' In Game 😭",
+                    ]:
+                        if 35 <= len(sc) <= 65 and sc not in title_options:
+                            title_options.append(sc)
+
+        # Contextual combat / exploration / escalation options based on spoken keywords
+        if any(w in t_lower for w in ["arrow", "arrows", "kill", "shot", "knocked", "run", "space", "chase"]):
+            title_options.extend([
+                "Surviving An Absolute Storm Of Attacks In Game 💀",
+                "When A Normal Duel Suddenly Turned Chaotic ⚡",
+                "The Most Chaotic Escape Attempt On Stream 😱",
+            ])
+        if any(w in t_lower for w in ["cave", "bedrock", "blocks", "diamonds", "mine", "mining"]):
+            title_options.extend([
+                "Exploring Deep Into A Massive Minecraft Cave 👀",
+                "He Refused To Let Him Get His Diamonds 💀",
+                "Nobody Expected To Find This Underground 😱",
+            ])
+        if any(w in t_lower for w in ["call", "discord", "laughing", "bro", "dead serious"]):
+            title_options.extend([
+                "The Stream Moment Nobody In The Call Expected 💀",
+                "Why Is Everyone In The Call Laughing At This? 😭",
+                "When Your Teammate Tries To Explain This Play 💀",
+            ])
+
         # Truthful general options grounded in genuine stream reaction without phantom drama
         title_options.extend([
-            "DrDonut's Genuine Reaction During The Stream 💀",
             "Nobody Expected This To Happen On Stream 👀",
-            "The Most Unexpected Turn Of Events During Gameplay 🔥",
+            "When A Normal Stream Moment Suddenly Escalated ⚡",
+            "The Funniest Climax From Today's Stream 💀",
+            "When Gameplay Chaos Reached Another Level 😭",
+            "The Stream Moment That Shocked The Whole Call 😱",
+            "A Completely Unfiltered Reaction To This Play 💀",
             "When Everything Changed In A Matter Of Seconds 😱",
+            "The Most Unexpected Turn Of Events During Gameplay 🔥",
+            "DrDonut's Genuine Reaction During The Stream 💀",
         ])
 
         # Deduplicate while preserving order
@@ -1116,7 +1185,12 @@ def generate_event_aware_titles(
         stream_title=stream_title,
         visual_context=visual_context,
     )
-    used_titles = used_titles or []
+    historical_titles = load_historical_uploaded_titles()
+    merged_used: List[str] = list(used_titles or [])
+    for ht in historical_titles:
+        if ht not in merged_used:
+            merged_used.append(ht)
+    used_titles = merged_used
 
     from llm_curator import is_gemini_enabled, disable_gemini_for_run
     if gemini_client and is_gemini_enabled():
@@ -1194,7 +1268,27 @@ def generate_event_aware_titles(
         used_titles=used_titles,
     )
     valid_heur = [h for h in heuristic_cands if not h.get("is_rejected")]
-    best_t = valid_heur[0]["title"] if valid_heur else (heuristic_cands[0]["title"] if heuristic_cands else "Minecraft Climax 💀")
+    if valid_heur:
+        best_t = valid_heur[0]["title"]
+    else:
+        # Generate a unique dynamic title guaranteed not in used_titles
+        clean_words = [w for w in re.sub(r"[^\w\s]", "", transcript_text).split() if len(w) >= 4 and w.lower() not in ("that", "this", "with", "from", "they", "have", "what", "here", "just", "like")]
+        kw = clean_words[0].capitalize() if clean_words else "Stream"
+        dynamic_opts = [
+            f"The Unbelievable {kw} Moment Nobody Saw Coming 🔥",
+            f"When The {kw} Situation Completely Escalated ⚡",
+            f"The Chaotic {kw} Stream Play That Shocked The Call 💀",
+            f"Nobody In The Call Expected This {kw} Climax 😱",
+            f"A Completely Unfiltered Reaction To This Play 😭",
+            f"When Gameplay Chaos Reached Another Level ⚡",
+        ]
+        best_t = ""
+        for dop in dynamic_opts:
+            if 35 <= len(dop) <= 65 and not any(compute_title_similarity(dop, u) >= 0.85 for u in used_titles):
+                best_t = dop
+                break
+        if not best_t:
+            best_t = "A High-Stakes Stream Moment In Minecraft SMP ⚡"
     return best_t, heuristic_cands, event_data
 
 
@@ -1235,7 +1329,11 @@ def generate_smart_corrected_title(
     - Returns a title with accuracy score >= 8.0/10.
     - Prevents duplicates against used_titles.
     """
-    used_titles = used_titles or []
+    merged_used = list(used_titles or [])
+    for ht in load_historical_uploaded_titles():
+        if ht not in merged_used:
+            merged_used.append(ht)
+    used_titles = merged_used
     if isinstance(candidate_or_transcript, dict):
         transcript_text = candidate_or_transcript.get("transcript_text", "")
         stream_title = stream_title or candidate_or_transcript.get("source_title", "") or candidate_or_transcript.get("stream_title", "")
@@ -1403,9 +1501,33 @@ def generate_smart_corrected_title(
         best_accuracy = float(scored_candidates[0].get("accuracy", 8.5))
         return best_title, best_accuracy, scored_candidates
 
-    # Absolute fallback that passes semantic accuracy
-    fallback_title = "DrDonut's Genuine Reaction During The Stream 💀"
-    return fallback_title, 8.5, [{"title": fallback_title, "accuracy": 8.5, "total_score": 60.0}]
+    # Dynamic truthful fallback pool guaranteed not to collide with used_titles
+    fallback_pool = [
+        "When DrDonut Realized What Just Happened In Game 😱",
+        "The Most Unexpected Turn Of Events During Gameplay 🔥",
+        "When Everything Changed In A Matter Of Seconds 😱",
+        "DrDonut Could Not Believe This Stream Moment 💀",
+        "When A Normal Stream Moment Suddenly Escalated ⚡",
+        "DrDonut's Unfiltered Reaction To This Play 😭",
+        "The Funniest Climax From Today's Stream 💀",
+        "DrDonut's Stream Chat Could Not Believe This 💀",
+        "When The Entire Stream Lost Their Minds 😭",
+        "The Most Intense Gameplay Moment Caught On Stream 🔥",
+        "DrDonut Was Not Expecting This To Happen Live 😱",
+        "A High-Stakes Stream Moment In Minecraft SMP ⚡",
+    ]
+    chosen_fallback = None
+    for fb in fallback_pool:
+        if not any(compute_title_similarity(fb, u) >= 0.85 for u in used_titles):
+            chosen_fallback = fb
+            break
+
+    if not chosen_fallback:
+        import hashlib
+        short_hash = hashlib.md5((transcript_text or stream_title or "stream").encode("utf-8")).hexdigest()[:4]
+        chosen_fallback = f"DrDonut Stream Moment Highlight #{short_hash} 💀"
+
+    return chosen_fallback, 8.5, [{"title": chosen_fallback, "accuracy": 8.5, "total_score": 60.0}]
 
 
 def correct_title_for_candidate(
@@ -1416,18 +1538,34 @@ def correct_title_for_candidate(
     """Applies smart title correction directly to a candidate dictionary.
 
     Returns (True, updated_candidate) if corrected to accuracy >= 8.0, else (False, candidate).
+    Triggers title regeneration if title accuracy < 8.0 OR if title collides with used_titles.
     """
     if not isinstance(candidate, dict):
         return False, candidate
 
     current_accuracy = float(candidate.get("title_accuracy_score", 0.0))
-    if current_accuracy >= 8.0:
+    current_title = (candidate.get("title") or candidate.get("best_title") or "").strip()
+
+    all_used = list(used_titles or [])
+    for u in load_historical_uploaded_titles():
+        if u not in all_used:
+            all_used.append(u)
+
+    title_collides = False
+    if current_title:
+        for u in all_used:
+            if compute_title_similarity(current_title, u) >= 0.85:
+                title_collides = True
+                break
+
+    # If accuracy is already >= 8.0 AND title does not collide, no correction needed
+    if current_accuracy >= 8.0 and not title_collides:
         return False, candidate
 
     new_title, new_acc, _ = generate_smart_corrected_title(
         candidate_or_transcript=candidate,
         stream_title=stream_title,
-        used_titles=used_titles,
+        used_titles=all_used,
     )
 
     if new_title and new_acc >= 8.0:

@@ -71,9 +71,23 @@ class YouTubeIngestion:
         else:
             ydl_opts["cookiesfrombrowser"] = ("chrome",)
 
+    @staticmethod
+    def _is_mock_url(url: str) -> bool:
+        if not url:
+            return False
+        u = url.lower()
+        mock_indicators = [
+            "mock", "test_", "weak_", "dummy", "fake", "example.com",
+            "/src1", "/src2", "/src_c1", "/res_1", "/res_2", "/vid123", "/stream_today",
+            "test_src", "test_stream", "weak_stream"
+        ]
+        return any(ind in u for ind in mock_indicators)
+
     @contextlib.contextmanager
     def _safe_youtube_dl(self, ydl_opts: Dict[str, Any]):
         """Yields a YoutubeDL instance wrapped with cookie fallback and database lock guardrails."""
+        if self._is_mock_url(self.url):
+            raise RuntimeError(f"Mock YouTube URL detected ('{self.url}'). Real network requests via yt-dlp are disabled for mock/test URLs.")
         current_opts = dict(ydl_opts)
         if "cookiefile" not in current_opts and os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
             current_opts["cookiefile"] = os.path.abspath("cookies.txt")

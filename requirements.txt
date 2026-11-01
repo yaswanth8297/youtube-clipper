@@ -12,3 +12,4 @@ apscheduler
 librosa
 requests
 yt-dlp[default]
+boto3
