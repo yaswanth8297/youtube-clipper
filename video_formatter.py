@@ -42,16 +42,16 @@ import numpy as np
 
 from ingestion import find_ffmpeg_dir
 
-DRDONUT_FACECAM_NORM = {"x": 0.0, "y": 0.0, "w": 0.2385, "h": 0.2389}
-DRDONUT_FACECAM_CROP = "w=458:h=258:x=0:y=0"
+DRDONUT_FACECAM_NORM = {"x": 0.0, "y": 0.0, "w": 0.2385, "h": 0.3300}
+DRDONUT_FACECAM_CROP = "w=458:h=360:x=0:y=0"
 
 FACECAM_PRESETS: Dict[str, str] = {
     "auto": "auto",
     "top-left": DRDONUT_FACECAM_CROP,
     "tl": DRDONUT_FACECAM_CROP,
     "drdonut": DRDONUT_FACECAM_CROP,
-    "top-right": "w=458:h=258:x=in_w-458:y=0",
-    "tr": "w=458:h=258:x=in_w-458:y=0",
+    "top-right": "w=458:h=360:x=in_w-458:y=0",
+    "tr": "w=458:h=360:x=in_w-458:y=0",
     "bottom-right": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "br": "w=in_w*0.32:h=in_h*0.48:x=in_w*0.68:y=in_h*0.52",
     "bottom-left": "w=in_w*0.32:h=in_h*0.48:x=0:y=in_h*0.52",
@@ -111,7 +111,7 @@ class WebcamInfo:
         self,
         has_webcam: bool,
         corner: Optional[str] = "top-left",
-        crop_filter: str = "crop=458:258:0:0",
+        crop_filter: str = "crop=458:360:0:0",
         is_fullscreen_facecam: bool = False,
         confidence: float = 0.0,
         face_box: Optional[Tuple[int, int, int, int]] = None,
@@ -305,7 +305,7 @@ def detect_webcam_face(
             if len(tr_faces) > 0:
                 tr_face_frames += 1
                 tr_detected = True
-                fx, fy, fw, fh = tr_faces[0]
+                fx, fy, fw, fh = max(tr_faces, key=lambda f: f[2] * f[3])
                 tr_face_boxes.append((tr_x_start + fx, fy, fw, fh))
 
         # Top-Left ROI
@@ -320,7 +320,7 @@ def detect_webcam_face(
             if len(tl_faces) > 0:
                 tl_face_frames += 1
                 tl_detected = True
-                fx, fy, fw, fh = tl_faces[0]
+                fx, fy, fw, fh = max(tl_faces, key=lambda f: f[2] * f[3])
                 tl_face_boxes.append((fx, fy, fw, fh))
 
         # Bottom-Right ROI (if neither top corner detected)
@@ -358,8 +358,8 @@ def detect_webcam_face(
         "fullscreen": full_face_frames,
     }
 
-    cam_w = min(520, w_in)
-    cam_h = min(320, h_in)
+    cam_w = int(round(w_in * 0.2385)) if w_in > 0 else 458
+    cam_h = int(round(h_in * 0.3300)) if h_in > 0 else 360
 
     if tr_face_frames > 0 and tr_face_frames >= tl_face_frames and avg_tr_black < 0.65:
         has_webcam = True
@@ -367,10 +367,12 @@ def detect_webcam_face(
         confidence = tr_face_frames / frames_checked
         recommended_layout = "split"
         avg_fy = int(np.mean([b[1] for b in tr_face_boxes])) if tr_face_boxes else 0
-        if avg_fy < int(h_in * 0.12):
-            cam_y = 0
+        if avg_fy > int(h_in * 0.20):
+            # Layout B: live stream chat occupies top ~13.6% (y=0..0.136*h_in), webcam is positioned below chat
+            cam_y = max(0, min(h_in - cam_h, int(round(h_in * 0.136))))
         else:
-            cam_y = max(0, min(h_in - cam_h, avg_fy - int(cam_h * 0.35)))
+            # Layout A: webcam docked directly at top edge
+            cam_y = 0
         crop_filter = f"w={cam_w}:h={cam_h}:x=in_w-{cam_w}:y={cam_y}"
         details = (
             f"Face detected in top/mid-right ({tr_face_frames}/{frames_checked} frames, "
@@ -382,10 +384,12 @@ def detect_webcam_face(
         confidence = tl_face_frames / frames_checked
         recommended_layout = "split"
         avg_fy = int(np.mean([b[1] for b in tl_face_boxes])) if tl_face_boxes else 0
-        if avg_fy < int(h_in * 0.12):
-            cam_y = 0
+        if avg_fy > int(h_in * 0.20):
+            # Layout B: live stream chat occupies top ~13.6% (y=0..0.136*h_in), webcam is positioned below chat
+            cam_y = max(0, min(h_in - cam_h, int(round(h_in * 0.136))))
         else:
-            cam_y = max(0, min(h_in - cam_h, avg_fy - int(cam_h * 0.35)))
+            # Layout A: webcam docked directly at top edge
+            cam_y = 0
         crop_filter = f"w={cam_w}:h={cam_h}:x=0:y={cam_y}"
         details = (
             f"Face detected in top/mid-left ({tl_face_frames}/{frames_checked} frames, "
@@ -819,7 +823,7 @@ def format_vertical_video(
         if facecam_box:
             clean_box = str(facecam_box).strip().lower()
             if clean_box in ("top-right", "tr"):
-                cam_crop_str = "w=458:h=258:x=in_w-458:y=0"
+                cam_crop_str = "w=458:h=360:x=in_w-458:y=0"
             elif clean_box in ("top-left", "tl", "drdonut"):
                 cam_crop_str = DRDONUT_FACECAM_CROP
             else:
@@ -843,18 +847,19 @@ def format_vertical_video(
             gameplay_crop_part = "crop=w=ih*(9/16)*0.85:h=ih:x=(iw-ow)/2:y=0"
 
         # If reaction burst is active, temporarily enlarge facecam during peak reaction
+        # Facecam crop offset (in_h-out_h)*0.85 keeps full face, eyes, and chin centered while trimming empty overhead space
         if reaction_burst and reaction_burst[1] > reaction_burst[0]:
             t1, t2 = reaction_burst
             burst_cam_h = 960
             burst_game_h = 960
             base_filter = (
                 f"[0:v]{cam_crop_part},"
-                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height},setsar=1[top_cam_norm];"
+                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height}:(in_w-out_w)/2:(in_h-out_h)*0.85,setsar=1[top_cam_norm];"
                 f"[0:v]{gameplay_crop_part},"
                 f"scale=1080:{gameplay_height}:force_original_aspect_ratio=increase,crop=1080:{gameplay_height},setsar=1[bot_game_norm];"
                 f"[top_cam_norm][bot_game_norm]vstack=inputs=2[v_norm];"
                 f"[0:v]{cam_crop_part},"
-                f"scale=1080:{burst_cam_h}:force_original_aspect_ratio=increase,crop=1080:{burst_cam_h},setsar=1[top_cam_burst];"
+                f"scale=1080:{burst_cam_h}:force_original_aspect_ratio=increase,crop=1080:{burst_cam_h}:(in_w-out_w)/2:(in_h-out_h)*0.85,setsar=1[top_cam_burst];"
                 f"[0:v]{gameplay_crop_part},"
                 f"scale=1080:{burst_game_h}:force_original_aspect_ratio=increase,crop=1080:{burst_game_h},setsar=1[bot_game_burst];"
                 f"[top_cam_burst][bot_game_burst]vstack=inputs=2[v_burst];"
@@ -863,7 +868,7 @@ def format_vertical_video(
         else:
             base_filter = (
                 f"[0:v]{cam_crop_part},"
-                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height},setsar=1[top_cam];"
+                f"scale=1080:{facecam_height}:force_original_aspect_ratio=increase,crop=1080:{facecam_height}:(in_w-out_w)/2:(in_h-out_h)*0.85,setsar=1[top_cam];"
                 f"[0:v]{gameplay_crop_part},"
                 f"scale=1080:{gameplay_height}:force_original_aspect_ratio=increase,crop=1080:{gameplay_height},setsar=1[bot_game];"
                 f"[top_cam][bot_game]vstack=inputs=2[v_stacked]"
@@ -1051,9 +1056,9 @@ def render_and_validate_short_with_retry(
         if attempt < total_attempts:
             if current_layout == "split":
                 # If top-left crop resulted in black void or missing face, check top-right or fallback to fill
-                if "top-right" in (cam_info.detections_by_region or {}) and cam_info.detections_by_region["top-right"] > 0 and current_crop != "crop=w=458:h=258:x=in_w-458:y=0":
+                if "top-right" in (cam_info.detections_by_region or {}) and cam_info.detections_by_region["top-right"] > 0 and current_crop != "crop=w=458:h=360:x=in_w-458:y=0":
                     print("[Video Formatter] Fallback 1: Switching to Top-Right webcam crop")
-                    current_crop = "crop=w=458:h=258:x=in_w-458:y=0"
+                    current_crop = "crop=w=458:h=360:x=in_w-458:y=0"
                     expected_webcam = True
                 else:
                     print("[Video Formatter] Fallback: Switching from Split to Priority 1 (Smart Crop/Zoom to fill 9:16)")
