@@ -269,28 +269,48 @@ class TestReliableDailyPublishing(unittest.TestCase):
             if os.path.exists(v_path):
                 os.remove(v_path)
 
-    # 8. GitHub Actions Scheduling Cron at 03:30 UTC & Fail-Closed Authorization
+    # 8. External cron-jobs.org Architecture via workflow_dispatch & Fail-Closed Authorization
     def test_08_cron_schedule_and_fail_closed_authorization(self):
+        """Verify external cron-jobs.org architecture via workflow_dispatch and fail-closed security."""
         workflow_path = os.path.join(".github", "workflows", "autopilot.yml")
         self.assertTrue(os.path.exists(workflow_path))
         with open(workflow_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        # Cron 03:30 UTC (09:00 AM IST)
-        self.assertIn("cron: '30 3 * * *'", content)
-        # Concurrency
+        # External cron-jobs.org triggering via workflow_dispatch
+        self.assertIn("workflow_dispatch:", content, "workflow_dispatch must be present for external cron-jobs.org scheduler")
+        self.assertIn("publish:", content, "publish input must be supported")
+        self.assertIn("dry_run:", content, "dry_run input must be supported")
+
+        # Concurrency protection
         self.assertIn("group: production-autopilot", content)
         self.assertIn("cancel-in-progress: false", content)
 
-        # Missing or false ENABLE_SCHEDULED_PUBLISH fails closed
-        auth_missing, _ = evaluate_workflow_publishing_authorization("schedule", {}, {})
-        self.assertFalse(auth_missing, "Missing authorization variable must fail closed")
+        # External cron-jobs.org trigger (publish=true, dry_run=false) authorizes publishing
+        auth_ext, _ = evaluate_workflow_publishing_authorization(
+            "workflow_dispatch",
+            {"publish": "true", "dry_run": "false"},
+            {},
+        )
+        self.assertTrue(auth_ext, "External cron-jobs.org trigger with publish=true and dry_run=false must authorize publishing")
 
-        auth_false, _ = evaluate_workflow_publishing_authorization("schedule", {}, {"ENABLE_SCHEDULED_PUBLISH": "false"})
-        self.assertFalse(auth_false, "Explicit false must fail closed")
+        # Missing or default inputs in workflow_dispatch fail closed
+        auth_missing, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", {}, {})
+        self.assertFalse(auth_missing, "Missing workflow_dispatch inputs must fail closed")
 
-        auth_true, _ = evaluate_workflow_publishing_authorization("schedule", {}, {"ENABLE_SCHEDULED_PUBLISH": "true"})
-        self.assertTrue(auth_true, "Explicit true authorizes scheduled publishing")
+        # dry_run=true or publish=false fail closed
+        auth_dry, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "true", "dry_run": "true"}, {})
+        self.assertFalse(auth_dry, "dry_run=true must fail closed")
+
+        auth_nopub, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", {"publish": "false", "dry_run": "false"}, {})
+        self.assertFalse(auth_nopub, "publish=false must fail closed")
+
+        # Push and pull_request events strictly fail closed
+        auth_push, _ = evaluate_workflow_publishing_authorization("push", {"publish": "true", "dry_run": "false"}, {})
+        self.assertFalse(auth_push, "Push events must never authorize publishing")
+
+        auth_pr, _ = evaluate_workflow_publishing_authorization("pull_request", {"publish": "true", "dry_run": "false"}, {})
+        self.assertFalse(auth_pr, "Pull request events must never authorize publishing")
 
     # 9. No Silent Skipping Candidate Status Reporting
     def test_09_no_silent_skipping_candidate_status_tracking(self):

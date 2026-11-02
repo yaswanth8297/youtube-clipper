@@ -119,9 +119,9 @@ jobs:
             CAND_LIMIT="40"
           fi
           echo "MAX_CANDIDATES_TO_EVALUATE=$CAND_LIMIT" >> .env
-          echo "DAILY_MIN_UPLOADS=3" >> .env
-          echo "DAILY_UPLOAD_TARGET=5" >> .env
-          echo "DAILY_MAX_UPLOADS=5" >> .env
+          echo "DAILY_MIN_UPLOADS=2" >> .env
+          echo "DAILY_UPLOAD_TARGET=3" >> .env
+          echo "DAILY_MAX_UPLOADS=3" >> .env
           if [ -n "$CLIENT_SECRETS" ]; then
             printf "%s\n" "$CLIENT_SECRETS" > client_secrets.json
             cp client_secrets.json client_secret.json 2>/dev/null || true
@@ -322,9 +322,9 @@ jobs:
           echo "Event: $EVENT_NAME"
           echo "Run: ${{ github.run_id }}"
           echo "Publishing mode: $([ "$PUBLISH_OPT_IN" = "true" ] && echo "ENABLED" || echo "DISABLED")"
-          echo "Daily minimum: 3"
-          echo "Daily target: 5"
-          echo "Daily maximum: 5"
+          echo "Daily minimum: 2"
+          echo "Daily target: 3"
+          echo "Daily maximum: 3"
           echo "Effective MAX_CANDIDATES_TO_EVALUATE: $MAX_CANDIDATES_TO_EVALUATE"
           echo "====================================="
           echo ""
@@ -344,10 +344,10 @@ jobs:
             echo "=== Performing YouTube OAuth & Channel Smoke Test ==="
             python publisher.py --test-auth
 
-            python daily_autopilot.py --check-now --publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE" --max-shorts 5
+            python daily_autopilot.py --check-now --publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE" --max-shorts 3
           else
             echo "Running in SAFE DRY-RUN mode (--no-publish)"
-            python daily_autopilot.py --check-now --no-publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE" --max-shorts 5
+            python daily_autopilot.py --check-now --no-publish --max-candidates "$MAX_CANDIDATES_TO_EVALUATE" --max-shorts 3
           fi
 
       - name: Commit Processed Stream & Learning State

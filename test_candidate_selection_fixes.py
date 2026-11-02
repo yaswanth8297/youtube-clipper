@@ -220,14 +220,40 @@ class TestCandidateSelectionFixes(unittest.TestCase):
             assert_publishing_guarded(publish=False, context="Production Publish")
 
     def test_11_github_actions_daily_schedule_and_concurrency(self):
-        """11. Verify GitHub Actions cron is 03:30 UTC (9:00 AM IST) and concurrency prevents overlaps."""
+        """11. Verify external cron-jobs.org architecture via workflow_dispatch and concurrency."""
+        from daily_autopilot import evaluate_workflow_publishing_authorization
+
         workflow_path = os.path.join(".github", "workflows", "autopilot.yml")
         self.assertTrue(os.path.exists(workflow_path), f"Workflow file {workflow_path} not found")
         with open(workflow_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("cron: '30 3 * * *'", content, "Cron must be scheduled at 30 3 * * * (03:30 UTC = 09:00 AM IST)")
+
+        # External cron-jobs.org triggers via workflow_dispatch API
+        self.assertIn("workflow_dispatch:", content, "workflow_dispatch must remain enabled for external cron-jobs.org triggers")
+        self.assertIn("publish:", content, "workflow_dispatch must support publish input")
+        self.assertIn("dry_run:", content, "workflow_dispatch must support dry_run input")
+
+        # Concurrency must prevent overlapping runs
         self.assertIn("group: production-autopilot", content, "Concurrency group must be production-autopilot")
         self.assertIn("cancel-in-progress: false", content, "Concurrency cancel-in-progress must be false")
+
+        # External cron-jobs.org authorization check (publish=true, dry_run=false)
+        auth_ext, _ = evaluate_workflow_publishing_authorization(
+            "workflow_dispatch",
+            inputs={"publish": "true", "dry_run": "false"},
+        )
+        self.assertTrue(auth_ext, "External scheduler trigger with publish=true and dry_run=false must authorize publishing")
+
+        # Default workflow_dispatch (without explicit publish=true, dry_run=false) must fail closed
+        auth_default, _ = evaluate_workflow_publishing_authorization("workflow_dispatch", inputs={})
+        self.assertFalse(auth_default, "workflow_dispatch without explicit publishing inputs must fail closed")
+
+        # Push and pull_request events must remain non-publishing by default
+        auth_push, _ = evaluate_workflow_publishing_authorization("push", inputs={"publish": "true", "dry_run": "false"})
+        self.assertFalse(auth_push, "Push events must never authorize publishing")
+
+        auth_pr, _ = evaluate_workflow_publishing_authorization("pull_request", inputs={"publish": "true", "dry_run": "false"})
+        self.assertFalse(auth_pr, "Pull request events must never authorize publishing")
 
     def test_12_daily_upload_quota_constants(self):
         """12. Daily quota goals: Minimum 3, Target 5, Maximum 5 with 120s cooldown."""
