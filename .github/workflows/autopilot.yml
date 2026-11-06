@@ -74,7 +74,7 @@ jobs:
           pip install --force-reinstall "opencv-python-headless==4.10.0.84"
 
           # Ensure the runner uses the current yt-dlp + EJS support.
-          pip install --upgrade "yt-dlp[default]"
+          pip install --upgrade "yt-dlp[default]" yt-dlp-ejs
           pip install pytest
 
       - name: Verify OpenCV
@@ -107,7 +107,8 @@ jobs:
           GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLIENT_SECRETS: ${{ secrets.CLIENT_SECRETS_JSON || secrets.CLIENT_SECRETS || secrets.CLIENT_SECRET_JSON }}
           TOKEN_DATA: ${{ secrets.TOKEN_JSON || secrets.TOKEN_DATA }}
-          COOKIES_DATA: ${{ secrets.COOKIES_TXT }}
+          COOKIES_DATA: ${{ secrets.COOKIES_TXT || secrets.YOUTUBE_COOKIES }}
+          PO_TOKEN_DATA: ${{ secrets.PO_TOKEN || secrets.YOUTUBE_PO_TOKEN }}
         run: |
           echo "GEMINI_API_KEY=$GEMINI_KEY" > .env
           echo "GEMINI_MODEL=${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}" >> .env
@@ -131,6 +132,10 @@ jobs:
           fi
           if [ -n "$COOKIES_DATA" ]; then
             printf "%s\n" "$COOKIES_DATA" > cookies.txt
+          fi
+          if [ -n "$PO_TOKEN_DATA" ]; then
+            echo "YOUTUBE_PO_TOKEN=$PO_TOKEN_DATA" >> .env
+            echo "PO_TOKEN=$PO_TOKEN_DATA" >> .env
           fi
           
           # Debug check: verify cookies.txt size on runner

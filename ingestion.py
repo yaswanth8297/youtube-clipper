@@ -53,6 +53,20 @@ class YouTubeIngestion:
             os.environ["PATH"] = self.ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
 
     @classmethod
+    def _apply_po_token(cls, ydl_opts: Dict[str, Any]) -> None:
+        """Injects PO Token from environment variables (YOUTUBE_PO_TOKEN or PO_TOKEN) if present."""
+        po_token = os.environ.get("YOUTUBE_PO_TOKEN") or os.environ.get("PO_TOKEN")
+        if po_token:
+            clean_token = str(po_token).strip()
+            if clean_token:
+                if "extractor_args" not in ydl_opts:
+                    ydl_opts["extractor_args"] = {}
+                if "youtube" not in ydl_opts["extractor_args"]:
+                    ydl_opts["extractor_args"]["youtube"] = {}
+                token_val = clean_token if "+" in clean_token else f"web+{clean_token}"
+                ydl_opts["extractor_args"]["youtube"]["po_token"] = [token_val]
+
+    @classmethod
     def _apply_cookies(cls, ydl_opts: Dict[str, Any], custom_cookie_file: Optional[str] = None) -> None:
         """Configures cookies: checks explicit cookies_file, cookies.txt in root/project if non-empty, else Chrome."""
         cookie_target = None
@@ -65,6 +79,17 @@ class YouTubeIngestion:
             root_cookie = os.path.join(project_root, "cookies.txt")
             if os.path.exists(root_cookie) and os.path.getsize(root_cookie) > 0:
                 cookie_target = root_cookie
+
+        if not cookie_target:
+            env_cookies = os.environ.get("YOUTUBE_COOKIES") or os.environ.get("COOKIES_DATA")
+            if env_cookies and len(env_cookies.strip()) > 10:
+                try:
+                    c_path = os.path.abspath("cookies.txt")
+                    with open(c_path, "w", encoding="utf-8") as f:
+                        f.write(env_cookies.strip())
+                    cookie_target = c_path
+                except OSError:
+                    pass
 
         if cookie_target:
             ydl_opts["cookiefile"] = os.path.abspath(cookie_target)
@@ -177,21 +202,22 @@ class YouTubeIngestion:
             },
             "format": "bv*[height<=1080]+ba/b",
         }
+        ydl_opts["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
 
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
+        self._apply_po_token(ydl_opts)
 
         if sections:
             ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(float(s.split('-')[0].strip('*')), float(s.split('-')[1])) for s in sections])
             ydl_opts["force_keyframes_at_cuts"] = True
 
         if audio_only:
-            # For audio extraction, avoid client-specific extractor overrides
-            # so yt-dlp can locate full pure-audio streams (e.g. format 140 M4A / 251 WebM)
-            ydl_opts.pop("extractor_args", None)
+            # Prioritize HLS m3u8 streams (e.g. formats 233, 234) to avoid SABR/DASH 403 blocks on datacenter IPs,
+            # while allowing fallback to pristine M4A DASH streams
             ydl_opts.update({
-                "format": "bestaudio[ext=m4a]/bestaudio/ba/b/best",
+                "format": "bestaudio[protocol*=m3u8]/bestaudio[ext=m4a]/bestaudio/ba/b/best",
                 "outtmpl": os.path.join(self.download_dir, "%(id)s.%(ext)s"),
                 "fixup": "never",
             })
@@ -224,6 +250,7 @@ class YouTubeIngestion:
             # CRITICAL: Ensure format is NOT specified in metadata inspection queries
             ydl_opts.pop("format", None)
             self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
+            self._apply_po_token(ydl_opts)
             try:
                 with self._safe_youtube_dl(ydl_opts) as ydl:
                     self._info_cache = ydl.extract_info(self.url, download=False)
@@ -347,17 +374,62 @@ class YouTubeIngestion:
                     return self._extract_audio_from_media(candidate, video_id)
                 return candidate
 
+        import time
+
         ydl_opts = self._get_ydl_options(audio_only=True)
         download_success = False
+        last_error = None
 
-        # Attempt 1: Configured primary audio selector
+        def _is_403_or_forbidden(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return ("403" in err_str and ("forbidden" in err_str or "http error" in err_str)) or "unable to download video data" in err_str
+
+        def _is_format_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return "requested format is not available" in err_str or "format is not available" in err_str
+
+        def _is_bot_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return "sign in to confirm" in err_str or "bot" in err_str
+
+        # Progressive multi-stage download attempts:
+        # Attempt 1: Configured primary format (HLS-prioritized audio + multi-client)
+        # Attempt 2: Broad audio selector 'bestaudio/best' (preserves regression test behavior)
+        # Attempt 3: Pure HLS audio selector (bypasses SABR/DASH IP-level 403 blocks)
+        # Attempt 4: Alternative player clients (mweb, android, ios)
+        # Attempt 5: Low-resolution media container (worst[ext=mp4]/best) + FFmpeg lossless audio extract
+        opts_stage2 = dict(ydl_opts)
+        opts_stage2["format"] = "bestaudio/best"
+        opts_stage2.pop("fixup", None)
+
+        opts_stage3 = dict(ydl_opts)
+        opts_stage3["format"] = "bestaudio[protocol*=m3u8]/ba*[protocol*=m3u8]/b*[protocol*=m3u8]"
+        opts_stage3.pop("fixup", None)
+
+        opts_stage4 = dict(ydl_opts)
+        opts_stage4["format"] = "bestaudio/best"
+        opts_stage4["extractor_args"] = {
+            "youtube": {
+                "player_client": ["mweb", "android", "ios"],
+                "player_skip": ["webpage", "configs"],
+            }
+        }
+        opts_stage4.pop("fixup", None)
+
+        opts_stage5 = dict(ydl_opts)
+        opts_stage5["format"] = "worst[ext=mp4]/worstaudio/worst/best"
+        opts_stage5.pop("fixup", None)
+
+        # Standard primary attempt
         try:
             with self._safe_youtube_dl(ydl_opts) as ydl:
                 ydl.download([self.url])
             download_success = True
         except Exception as e:
+            last_error = e
             err_msg = str(e).lower()
-            if "sign in to confirm" in err_msg or "bot" in err_msg:
+
+            if _is_bot_error(e):
                 print("\n" + "=" * 78)
                 print("[BOT VERIFICATION ERROR] YouTube requires authentication to download audio.")
                 print("To bypass this, please export cookies from your browser into 'cookies.txt'")
@@ -365,35 +437,47 @@ class YouTubeIngestion:
                 print("=" * 78 + "\n")
                 raise
 
-            is_format_error = (
-                "requested format is not available" in err_msg
-                or "format is not available" in err_msg
-            )
-            if not is_format_error:
-                # Do NOT hide unrelated errors (e.g. network failure, permission denied)
+            is_fmt = _is_format_error(e)
+            is_403 = _is_403_or_forbidden(e)
+
+            if not is_fmt and not is_403:
+                # Do NOT hide unrelated errors (e.g. network reset, permission denied)
                 raise
 
-            print(f"[ingestion] Primary audio format selector failed ({e}).")
-            print("[ingestion] Retrying with broad fallback selector 'bestaudio/best'...")
+            if is_fmt:
+                print(f"[ingestion] Primary audio format selector failed ({e}). Retrying with broad fallback 'bestaudio/best'...")
+            elif is_403:
+                print(f"[ingestion] Primary audio download hit HTTP 403 Forbidden ({e}). Engaging anti-403 fallback cascade...")
 
-        # Attempt 2: Fallback selector if Attempt 1 had format unavailability
+        # If primary failed with format error or 403, run remaining fallbacks with exponential backoff
         if not download_success:
-            fallback_opts = dict(ydl_opts)
-            fallback_opts["format"] = "bestaudio/best"
-            if "extractor_args" in fallback_opts:
-                fallback_opts.pop("extractor_args", None)
-            fallback_opts.pop("fixup", None)
-            try:
-                with self._safe_youtube_dl(fallback_opts) as ydl:
-                    ydl.download([self.url])
-                download_success = True
-            except Exception as e:
-                err_msg = str(e).lower()
-                if "sign in to confirm" in err_msg or "bot" in err_msg:
-                    print("\n" + "=" * 78)
-                    print("[BOT VERIFICATION ERROR] YouTube requires authentication to download audio.")
-                    print("=" * 78 + "\n")
-                raise
+            remaining_attempts = [
+                ("Broad audio selector", opts_stage2, 0.0),
+                ("Pure HLS audio stream", opts_stage3, 2.0),
+                ("Mobile Web/Android client profile", opts_stage4, 4.0),
+                ("Low-res video container with FFmpeg extract", opts_stage5, 4.0),
+            ]
+
+            for attempt_name, current_opts, backoff_sec in remaining_attempts:
+                if backoff_sec > 0:
+                    print(f"[ingestion] Waiting {backoff_sec:.1f}s backoff before trying {attempt_name}...")
+                    time.sleep(backoff_sec)
+
+                try:
+                    with self._safe_youtube_dl(current_opts) as ydl:
+                        ydl.download([self.url])
+                    download_success = True
+                    print(f"[ingestion] Audio download succeeded via {attempt_name}!")
+                    break
+                except Exception as e:
+                    last_error = e
+                    if _is_bot_error(e):
+                        raise
+                    if _is_format_error(e) or _is_403_or_forbidden(e):
+                        print(f"[ingestion] {attempt_name} failed ({e}). Continuing fallback sequence...")
+                        continue
+                    # Re-raise unexpected/unrelated exceptions
+                    raise
 
         for ext in [".m4a", ".mp4", ".mp3", ".webm", ".opus", ".wav"]:
             candidate = os.path.join(self.download_dir, f"{video_id}{ext}")
@@ -401,6 +485,16 @@ class YouTubeIngestion:
                 if ext.lower() == ".mp4":
                     return self._extract_audio_from_media(candidate, video_id)
                 return candidate
+
+        if not download_success and last_error:
+            if _is_403_or_forbidden(last_error):
+                raise RuntimeError(
+                    f"YouTube HTTP 403 Forbidden: unable to download audio data for video '{video_id}'. "
+                    f"All anti-403 fallback strategies and player client profiles were rejected ({last_error})."
+                ) from last_error
+            raise RuntimeError(
+                f"Failed to download audio track for video '{video_id}': {last_error}"
+            ) from last_error
 
         raise FileNotFoundError(
             f"Audio file was not found in {self.download_dir} for video {video_id}"
@@ -463,6 +557,7 @@ class YouTubeIngestion:
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
+        self._apply_po_token(ydl_opts)
 
         download_success = False
         try:

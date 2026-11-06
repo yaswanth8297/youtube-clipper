@@ -13,3 +13,4 @@ librosa
 requests
 yt-dlp[default]
 boto3
+yt-dlp-ejs

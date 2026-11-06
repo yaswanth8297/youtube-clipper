@@ -120,6 +120,17 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
         opts["cookiefile"] = COOKIE_FILE
 
+    po_token = os.environ.get("YOUTUBE_PO_TOKEN") or os.environ.get("PO_TOKEN")
+    if po_token:
+        clean_token = str(po_token).strip()
+        if clean_token:
+            if "extractor_args" not in opts:
+                opts["extractor_args"] = {}
+            if "youtube" not in opts["extractor_args"]:
+                opts["extractor_args"]["youtube"] = {}
+            token_val = clean_token if "+" in clean_token else f"web+{clean_token}"
+            opts["extractor_args"]["youtube"]["po_token"] = [token_val]
+
     if extra_opts:
         opts.update(extra_opts)
 
@@ -1066,6 +1077,7 @@ def print_drdonut_daily_report(
     retries_count: int = 0,
     rejection_breakdown: Optional[Dict[str, int]] = None,
     reserve_queue_file: Optional[str] = None,
+    failed_sources: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Prints the DRDONUT DAILY REPORT format specified in Section 14 and Requirement 13."""
     v_up = verified_uploaded if verified_uploaded is not None else uploaded_count
@@ -1115,6 +1127,11 @@ def print_drdonut_daily_report(
             print(f"Reserve queue status: {'HEALTHY' if r_stats['is_healthy'] else 'REPLENISHMENT RECOMMENDED (< 7 days)'}")
         except Exception:
             pass
+    if failed_sources:
+        print("\nFailed sources evaluated (NOT marked as processed):")
+        for fs in failed_sources:
+            print(f"  * {fs.get('video_id', 'unknown')} ('{fs.get('title', '')}'): Stage=[{fs.get('stage', 'unknown')}] Reason=[{fs.get('reason', 'unknown')}]")
+
     if v_up < minimum:
         shortfall_val = minimum - v_up
         print(f"Shortfall: {shortfall_val} below daily minimum")
@@ -1689,6 +1706,7 @@ def run_daily_autopilot(
     t_rendering_total = 0.0
     t_upload_total = 0.0
     sources_processed = 0
+    failed_sources: List[Dict[str, Any]] = []
 
     all_raw_cands: List[Dict[str, Any]] = []
     all_curated_cands: List[Dict[str, Any]] = []
@@ -1859,17 +1877,30 @@ def run_daily_autopilot(
                 min_qualifying_shorts=DAILY_MIN_UPLOADS,
             )
         except Exception as e:
-            print(f"\n[Autopilot] Source processing failed:")
-            print(f"Video ID: {src_id}")
-            print(f"Reason: {e}\n")
-            if source_idx == 0 and uploaded_count == 0:
-                return {
-                    "status": "source_failed",
-                    "reason": str(e),
-                    "source_video_id": src_id,
-                    "source_videos_processed": 0,
-                    "published_shorts": [],
-                }
+            err_str = str(e)
+            err_lower = err_str.lower()
+            if "audio" in err_lower or "403" in err_lower or "[3/6]" in err_lower:
+                fail_stage = "audio_download"
+            elif "slic" in err_lower or "slice" in err_lower or "section" in err_lower:
+                fail_stage = "video_slicing"
+            elif "render" in err_lower:
+                fail_stage = "rendering"
+            elif "metadata" in err_lower or "[1/6]" in err_lower:
+                fail_stage = "metadata_ingestion"
+            else:
+                fail_stage = "pipeline_evaluation"
+
+            failed_sources.append({
+                "video_id": src_id,
+                "title": src_title,
+                "reason": err_str,
+                "stage": fail_stage,
+                "source_idx": source_idx + 1,
+            })
+            print(f"\n[Autopilot] Source video #{source_idx + 1} ({src_id}) failed at stage: [{fail_stage}]")
+            print(f"Reason: {err_str}")
+            print(f"[Autopilot] Source '{src_id}' will NOT be marked as processed.")
+            print(f"[Autopilot] Continuing to evaluate next eligible source in queue...\n")
             continue
 
         if not pipeline_result:
@@ -2365,6 +2396,21 @@ def run_daily_autopilot(
             # Dry run notice for state file
             print(f"[Autopilot] Notice: Running in dry-run mode (publish=False). State file '{state_file}' will NOT be modified.")
 
+    # If all eligible sources failed during ingestion/downloading
+    if sources_processed == 0 and uploaded_count == 0 and (publish or rendered_count == 0) and failed_sources:
+        first_fail = failed_sources[0]
+        print(f"\n[Autopilot] Ingestion failed across all {len(failed_sources)} evaluated source(s).")
+        print(f"First failed Video ID: {first_fail['video_id']} at stage [{first_fail['stage']}]")
+        print(f"Reason: {first_fail['reason']}\n")
+        return {
+            "status": "source_failed",
+            "reason": first_fail["reason"],
+            "source_video_id": first_fail["video_id"],
+            "source_videos_processed": 0,
+            "published_shorts": [],
+            "failed_sources": failed_sources,
+        }
+
     if publish:
         if upload_attempts == 0 and len(all_final_selected) > 0:
             print("ERROR: PUBLISHING WAS AUTHORIZED BUT NO UPLOAD ATTEMPT OCCURRED")
@@ -2430,6 +2476,7 @@ def run_daily_autopilot(
         retries_count=retries_count_total,
         rejection_breakdown=rejection_breakdown_total,
         reserve_queue_file=reserve_queue_file,
+        failed_sources=failed_sources,
     )
 
     remaining_uploads = max(0, effective_target - (effective_uploads if publish else rendered_count))

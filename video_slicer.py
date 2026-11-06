@@ -72,14 +72,44 @@ def slice_youtube_video(
             }
         },
     }
+    if not (os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0):
+        env_cookies = os.environ.get("YOUTUBE_COOKIES") or os.environ.get("COOKIES_DATA")
+        if env_cookies and len(env_cookies.strip()) > 10:
+            try:
+                with open("cookies.txt", "w", encoding="utf-8") as f:
+                    f.write(env_cookies.strip())
+            except OSError:
+                pass
+
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
         ydl_opts["cookiefile"] = os.path.abspath("cookies.txt")
     if ffmpeg_dir:
         ydl_opts["ffmpeg_location"] = ffmpeg_dir
 
-    print(f"  * Slicing video segment [{start_time:.1f}s -> {end_time:.1f}s] via yt-dlp...", flush=True)
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    po_token = os.environ.get("YOUTUBE_PO_TOKEN") or os.environ.get("PO_TOKEN")
+    if po_token:
+        clean_token = str(po_token).strip()
+        if clean_token:
+            token_val = clean_token if "+" in clean_token else f"web+{clean_token}"
+            ydl_opts["extractor_args"]["youtube"]["po_token"] = [token_val]
+
+    import time
+    slice_success = False
+    for attempt in range(1, 4):
+        try:
+            print(f"  * Slicing video segment [{start_time:.1f}s -> {end_time:.1f}s] via yt-dlp (Attempt #{attempt})...", flush=True)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            slice_success = True
+            break
+        except Exception as e:
+            err_str = str(e).lower()
+            if ("403" in err_str or "forbidden" in err_str or "unable to download video data" in err_str) and attempt < 3:
+                backoff = 2.0 * attempt
+                print(f"  * Warning: Slicing attempt #{attempt} hit HTTP 403 Forbidden ({e}). Retrying in {backoff:.1f}s...", flush=True)
+                time.sleep(backoff)
+                continue
+            raise
 
     # Find the downloaded temporary output file
     downloaded_file: Optional[str] = None
