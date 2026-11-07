@@ -1080,6 +1080,7 @@ def print_drdonut_daily_report(
     rejection_breakdown: Optional[Dict[str, int]] = None,
     reserve_queue_file: Optional[str] = None,
     failed_sources: Optional[List[Dict[str, Any]]] = None,
+    publish: bool = True,
 ) -> None:
     """Prints the DRDONUT DAILY REPORT format specified in Section 14 and Requirement 13."""
     v_up = verified_uploaded if verified_uploaded is not None else uploaded_count
@@ -1112,8 +1113,14 @@ def print_drdonut_daily_report(
                 print(f"  * {r_name}: {r_cnt}")
     print(f"Primary candidates selected: {selected_count}")
     print(f"Backup candidates available: {backup_count}")
-    print(f"Successful public uploads: {v_up}")
-    print(f"Failed uploads: {failed_count}")
+    if publish:
+        print(f"Successful public uploads: {v_up}")
+        print(f"Failed uploads: {failed_count}")
+    else:
+        print("Mode: SAFE DRY-RUN (Uploads Disabled)")
+        print(f"Successful renders: {rendered_count}")
+        print(f"Failed renders: {failed_count}")
+        print("YouTube uploads: SKIPPED (Dry run)")
     print(f"Number of retries: {retries_count}")
     print(f"Daily minimum (3) reached: {'YES' if v_up >= minimum else 'NO'}")
     print(f"Daily target (5) reached: {'YES' if v_up >= target else 'NO'}")
@@ -1140,14 +1147,24 @@ def print_drdonut_daily_report(
         if (q_count or 0) < minimum:
             print(f"Exact reason: Only {q_count} candidate(s) passed all quality gates (viral score >= 75/80, standalone >= 7.0, duration 14-60s, title accuracy >= 8.0).")
         else:
-            print(f"Exact reason: {q_count} candidate(s) passed quality gates, but {failed_count} upload/render failure(s) occurred and backup pool was exhausted.")
+            if publish:
+                print(f"Exact reason: {q_count} candidate(s) passed quality gates, but {failed_count} upload/render failure(s) occurred and backup pool was exhausted.")
+            else:
+                print(f"Exact reason: {q_count} candidate(s) passed quality gates, but {failed_count} render failure(s) occurred and backup pool was exhausted. Uploads were skipped in safe dry-run mode.")
     print("=" * 50)
 
     print("\n" + "=" * 40)
-    print("=== DAILY UPLOAD SUMMARY ===")
-    print(f"Target: {minimum}")
-    print(f"Verified uploads: {v_up}")
-    print(f"Failed uploads: {failed_count}")
+    if publish:
+        print("=== DAILY UPLOAD SUMMARY ===")
+        print(f"Target: {minimum}")
+        print(f"Verified uploads: {v_up}")
+        print(f"Failed uploads: {failed_count}")
+    else:
+        print("=== DAILY DRY-RUN SUMMARY ===")
+        print(f"Target renders: {minimum}")
+        print(f"Verified renders: {rendered_count}")
+        print(f"Failed renders: {failed_count}")
+        print("YouTube uploads: SKIPPED (Dry run)")
     print(f"Remaining candidates: {remaining_backups}")
     print(f"Daily target reached: {'YES' if v_up >= minimum else 'NO'}")
     if v_up < minimum:
@@ -1158,21 +1175,37 @@ def print_drdonut_daily_report(
         if (q_count or 0) < minimum:
             print(f"Reason: Only {q_count} candidate(s) met all quality thresholds (viral score >= 75/80, standalone >= 7.0, duration <= 60s, anti-cannibalization).")
         else:
-            print(f"Reason: {q_count} candidates qualified, but {failed_count} upload/render/verification attempt(s) failed, resulting in {v_up} verified uploads.")
+            if publish:
+                print(f"Reason: {q_count} candidates qualified, but {failed_count} upload/render/verification attempt(s) failed, resulting in {v_up} verified uploads.")
+            else:
+                print(f"Reason: {q_count} candidates qualified, but {failed_count} candidate render attempt(s) failed, resulting in {rendered_count} verified render(s). Uploads were skipped in safe dry-run mode.")
     print("=" * 40)
 
     print("\n" + "=" * 50)
-    print(f"Daily upload target: {target}")
-    print(f"Successfully uploaded: {v_up}")
-    print(f"Remaining: {remaining_quota}")
-    if v_up >= target:
-        print("Daily target reached.")
-    else:
-        print(f"{v_up}/{target} uploads completed — {remaining_quota} shortfall")
-        if (q_count or 0) < target:
-            print(f"Reason: Only {q_count or 0} candidates passed all quality gates.")
+    if publish:
+        print(f"Daily upload target: {target}")
+        print(f"Successfully uploaded: {v_up}")
+        print(f"Remaining: {remaining_quota}")
+        if v_up >= target:
+            print("Daily target reached.")
         else:
-            print(f"Reason: {q_count} candidates qualified, but upload/render/verification errors resulted in {v_up} verified upload(s).")
+            print(f"{v_up}/{target} uploads completed — {remaining_quota} shortfall")
+            if (q_count or 0) < target:
+                print(f"Reason: Only {q_count or 0} candidates passed all quality gates.")
+            else:
+                print(f"Reason: {q_count} candidates qualified, but upload/render/verification errors resulted in {v_up} verified upload(s).")
+    else:
+        print(f"Daily render target: {target}")
+        print(f"Successfully rendered: {rendered_count}")
+        print(f"Remaining: {max(0, target - rendered_count)}")
+        if rendered_count >= target:
+            print("Daily target reached.")
+        else:
+            print(f"{rendered_count}/{target} renders completed — {max(0, target - rendered_count)} shortfall")
+            if (q_count or 0) < target:
+                print(f"Reason: Only {q_count or 0} candidates passed all quality gates.")
+            else:
+                print(f"Reason: {q_count} candidates qualified, but render errors resulted in {rendered_count} verified render(s). Uploads skipped in dry-run mode.")
     print("=" * 50 + "\n")
 
     print("\n" + "=" * 40)
@@ -1184,9 +1217,14 @@ def print_drdonut_daily_report(
     print(f"QUALIFYING: {q_count}")
     print(f"SELECTED: {selected_count}")
     print(f"RENDERED: {rendered_count}")
-    print(f"UPLOAD ATTEMPTS: {up_att}")
-    print(f"VERIFIED UPLOADED: {v_up}")
-    print(f"FAILED: {failed_count}")
+    if publish:
+        print(f"UPLOAD ATTEMPTS: {up_att}")
+        print(f"VERIFIED UPLOADED: {v_up}")
+        print(f"FAILED: {failed_count}")
+    else:
+        print("UPLOAD ATTEMPTS: 0 (Dry run)")
+        print("VERIFIED UPLOADED: 0 (Dry run)")
+        print(f"FAILED RENDERS: {failed_count}")
     print(f"REMAINING QUOTA: {remaining_quota}")
     if shortfall > 0:
         print(f"SHORTFALL: {shortfall}")
@@ -1235,9 +1273,14 @@ def print_drdonut_daily_report(
     print(f"Candidates evaluated: {c_eval}")
     print(f"Qualified: {q_count}")
     print(f"Rendered: {rendered_count}")
-    print(f"Upload attempts: {up_att}")
-    print(f"Verified uploads: {v_up}")
-    print(f"Failed uploads: {failed_count}")
+    if publish:
+        print(f"Upload attempts: {up_att}")
+        print(f"Verified uploads: {v_up}")
+        print(f"Failed uploads: {failed_count}")
+    else:
+        print("Upload attempts: 0 (Dry run)")
+        print("Verified uploads: 0 (Dry run)")
+        print(f"Failed renders: {failed_count}")
     print(f"Remaining quota: {remaining_quota}")
     print(f"Sources processed: {sources_processed}")
     print("")
@@ -1249,7 +1292,9 @@ def print_drdonut_daily_report(
     else:
         status_str = "ZERO"
     print(f"STATUS:\n{status_str}")
-    if eff_v < minimum:
+    if not publish:
+        print("\nNOTE: Safe dry-run mode active. No videos were uploaded to YouTube.")
+    elif eff_v < minimum:
         print("\n" + "*" * 60)
         print("CRITICAL ALERT: DAILY MINIMUM UPLOADS NOT ACHIEVED")
         print(f"Verified Uploads: {eff_v} / Required Minimum: {minimum}")
@@ -2545,6 +2590,7 @@ def run_daily_autopilot(
         rejection_breakdown=rejection_breakdown_total,
         reserve_queue_file=reserve_queue_file,
         failed_sources=failed_sources,
+        publish=publish,
     )
 
     remaining_uploads = max(0, effective_target - (effective_uploads if publish else rendered_count))

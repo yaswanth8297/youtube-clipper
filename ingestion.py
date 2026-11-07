@@ -1,9 +1,36 @@
 import contextlib
 import os
+import re
 import shutil
 import subprocess
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import yt_dlp
+
+
+def _redact_sensitive_diagnostics(text: str) -> str:
+    """Redacts sensitive credentials, tokens, signed URLs, and headers from diagnostic output."""
+    if not text:
+        return text
+    redacted = str(text)
+    # Redact Authorization headers and Bearer tokens
+    redacted = re.sub(r'(?i)(bearer\s+|authorization:\s*(?:bearer\s+)?)[^\s"\';\r\n]+', r'\1[REDACTED]', redacted)
+    # Redact Cookies in headers or text
+    redacted = re.sub(r'(?i)(cookie:\s*)[^\r\n"\']+', r'\1[REDACTED]', redacted)
+    # Redact API keys, tokens, secrets in key-value format (e.g. api_key=..., po_token=...)
+    redacted = re.sub(r'(?i)((?:api[_-]?key|po_token|access_token|client_secret)\s*[:=]\s*)[^\s"\';\r\n&]+', r'\1[REDACTED]', redacted)
+    # Redact -headers argument value in FFmpeg command line (including multiline strings)
+    redacted = re.sub(r'-headers\s+"[^"]+"', r'-headers "[REDACTED_HEADERS]"', redacted, flags=re.DOTALL)
+    redacted = re.sub(r"-headers\s+'[^']+'", r"-headers '[REDACTED_HEADERS]'", redacted, flags=re.DOTALL)
+    # Redact sensitive query parameters in URLs (sig, lsig, po_token, token, key, api_key, etc.)
+    redacted = re.sub(r'([?&](?:sig|lsig|po_token|token|key|api_key|auth)=)[^&\s"\'()]+', r'\1[REDACTED]', redacted)
+    # Redact entire googlevideo.com query string to prevent signature leaks
+    redacted = re.sub(
+        r'(https?://[a-zA-Z0-9.\-]*googlevideo\.com/[^\s"\'?()]+)\?[^\s"\'()]+',
+        r'\1?[REDACTED_QUERY]',
+        redacted
+    )
+    return redacted
 
 
 def find_ffmpeg_dir() -> Optional[str]:
@@ -33,6 +60,36 @@ def find_ffmpeg_dir() -> Optional[str]:
             return p
 
     return None
+
+
+class CapturingYDLLogger:
+    """Captures and preserves yt-dlp logging, including FFmpeg command lines and stderr, with credential redaction."""
+
+    def __init__(self):
+        self.messages: List[str] = []
+        self.ffmpeg_cmd: Optional[str] = None
+        self.ffmpeg_stderr: List[str] = []
+
+    def debug(self, msg: str) -> None:
+        clean = _redact_sensitive_diagnostics(str(msg).strip())
+        self.messages.append(clean)
+        if "ffmpeg command line:" in clean:
+            self.ffmpeg_cmd = clean
+        elif any(k in clean for k in ["[https @", "[http @", "Server returned", "Error opening", "HTTP error", "error:"]):
+            self.ffmpeg_stderr.append(clean)
+
+    def info(self, msg: str) -> None:
+        clean = _redact_sensitive_diagnostics(str(msg).strip())
+        self.messages.append(clean)
+
+    def warning(self, msg: str) -> None:
+        clean = _redact_sensitive_diagnostics(f"WARNING: {msg}".strip())
+        self.messages.append(clean)
+
+    def error(self, msg: str) -> None:
+        clean = _redact_sensitive_diagnostics(f"ERROR: {msg}".strip())
+        self.messages.append(clean)
+        self.ffmpeg_stderr.append(clean)
 
 
 class YouTubeIngestion:
@@ -445,9 +502,11 @@ class YouTubeIngestion:
                 raise
 
             if is_fmt:
-                print(f"[ingestion] Primary audio format selector failed ({e}). Retrying with broad fallback 'bestaudio/best'...")
+                clean_e = _redact_sensitive_diagnostics(str(e))
+                print(f"[ingestion] Primary audio format selector failed ({clean_e}). Retrying with broad fallback 'bestaudio/best'...")
             elif is_403:
-                print(f"[ingestion] Primary audio download hit HTTP 403 Forbidden ({e}). Engaging anti-403 fallback cascade...")
+                clean_e = _redact_sensitive_diagnostics(str(e))
+                print(f"[ingestion] Primary audio download hit HTTP 403 Forbidden ({clean_e}). Engaging anti-403 fallback cascade...")
 
         # If primary failed with format error or 403, run remaining fallbacks with exponential backoff
         if not download_success:
@@ -474,7 +533,8 @@ class YouTubeIngestion:
                     if _is_bot_error(e):
                         raise
                     if _is_format_error(e) or _is_403_or_forbidden(e):
-                        print(f"[ingestion] {attempt_name} failed ({e}). Continuing fallback sequence...")
+                        clean_e = _redact_sensitive_diagnostics(str(e))
+                        print(f"[ingestion] {attempt_name} failed ({clean_e}). Continuing fallback sequence...")
                         continue
                     # Re-raise unexpected/unrelated exceptions
                     raise
@@ -528,22 +588,29 @@ class YouTubeIngestion:
                 except OSError:
                     pass
 
-        # Let yt-dlp make the authenticated YouTube request and download only
-        # the requested range. We set force_keyframes_at_cuts=False to prevent
-        # FFmpeg from crashing with access violations during in-flight network decoding;
-        # the subsequent local FFmpeg pass normalizes keyframes, container, and moov atom.
+        # Primary HLS-prioritized format selector
         format_selector = (
             "bestvideo[protocol*=m3u8][height<=1080]+bestaudio[protocol*=m3u8]/"
+            "bestvideo[protocol*=m3u8]+bestaudio[protocol*=m3u8]/"
             "bestvideo[height<=1080]+bestaudio/"
             "bv*[height<=1080]+ba/b/best"
         )
 
+        start_wall_time = time.time()
+        max_section_download_sec = 180.0  # Overall budget across all fallback stages
+
+        def _deadline_progress_hook(d: Dict[str, Any]) -> None:
+            if time.time() - start_wall_time > max_section_download_sec:
+                raise yt_dlp.utils.DownloadError(
+                    f"Overall section download deadline ({max_section_download_sec:.0f}s) exceeded."
+                )
+
         ydl_opts: Dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
             "noplaylist": True,
-            "retries": 10,
-            "fragment_retries": 10,
+            "retries": 3,
+            "fragment_retries": 3,
+            "socket_timeout": 15,
+            "progress_hooks": [_deadline_progress_hook],
             "format": format_selector,
             "js_runtimes": {"node": {}},
             "outtmpl": temp_template,
@@ -559,40 +626,131 @@ class YouTubeIngestion:
         self._apply_cookies(ydl_opts, custom_cookie_file=self.cookies_file)
         self._apply_po_token(ydl_opts)
 
-        download_success = False
-        try:
-            with self._safe_youtube_dl(ydl_opts) as ydl:
-                ydl.download([self.url])
-            download_success = True
-        except Exception as e:
-            err_msg = str(e).lower()
-            if "sign in to confirm" in err_msg or "bot" in err_msg:
-                print("\n" + "=" * 78)
-                print("[BOT VERIFICATION ERROR]")
-                print("YouTube requires authentication for this video.")
-                print("Please provide a fresh cookies.txt file.")
-                print("=" * 78 + "\n")
-                raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
+        def _is_403_or_forbidden(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return ("403" in err_str and ("forbidden" in err_str or "http error" in err_str)) or "unable to download video data" in err_str
 
-            is_format_error = (
-                "requested format is not available" in err_msg
-                or "format is not available" in err_msg
+        def _is_format_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return "requested format is not available" in err_str or "format is not available" in err_str
+
+        def _is_bot_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return "sign in to confirm" in err_str or "bot" in err_str
+
+        def _is_retriable_section_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            if "deadline" in err_str or "budget" in err_str:
+                return False
+            return (
+                _is_format_error(err)
+                or _is_403_or_forbidden(err)
+                or "ffmpeg exited with code" in err_str
+                or "error opening input" in err_str
+                or "server returned" in err_str
             )
-            if not is_format_error:
-                raise RuntimeError(f"yt-dlp failed to download the video section:\n{e}") from e
 
-            print(f"[ingestion] Primary video format selector failed ({e}). Retrying with broad fallback...")
+        stages = [
+            ("Primary HLS/DASH selector", dict(ydl_opts), 0.0),
+            ("Pure HLS stream selector", {
+                **dict(ydl_opts),
+                "format": "bestvideo[protocol*=m3u8][height<=1080]+bestaudio[protocol*=m3u8]/bestvideo[protocol*=m3u8]+bestaudio/best",
+            }, 1.5),
+            ("Broad video/audio fallback selector", {
+                **dict(ydl_opts),
+                "format": "bv*[height<=1080]+ba/b/best",
+            }, 2.0),
+        ]
+
+        download_success = False
+        last_error: Optional[Exception] = None
+        last_logger: Optional[CapturingYDLLogger] = None
+
+        for attempt_name, current_opts, backoff_sec in stages:
+            elapsed = time.time() - start_wall_time
+            if elapsed >= max_section_download_sec:
+                print(
+                    f"[ingestion] Overall section download budget ({max_section_download_sec:.0f}s) "
+                    f"reached after {elapsed:.1f}s. Aborting further stages."
+                )
+                break
+
+            if backoff_sec > 0:
+                print(f"[ingestion] Waiting {backoff_sec:.1f}s backoff before trying {attempt_name}...")
+                time.sleep(backoff_sec)
+
+            logger = CapturingYDLLogger()
+            current_opts["logger"] = logger
+            current_opts["verbose"] = True
+            last_logger = logger
+
+            try:
+                with self._safe_youtube_dl(current_opts) as ydl:
+                    ydl.download([self.url])
+                download_success = True
+                print(f"[ingestion] Video section download succeeded via {attempt_name}!")
+                break
+            except Exception as e:
+                last_error = e
+                if _is_bot_error(e):
+                    print("\n" + "=" * 78)
+                    print("[BOT VERIFICATION ERROR]")
+                    print("YouTube requires authentication for this video.")
+                    print("Please provide a fresh cookies.txt file.")
+                    print("=" * 78 + "\n")
+                    clean_bot_err = _redact_sensitive_diagnostics(str(e))
+                    raise RuntimeError(f"yt-dlp failed to download the video section:\n{clean_bot_err}") from e
+
+                if not _is_retriable_section_error(e):
+                    # Do not swallow unexpected unrelated errors
+                    break
+
+                clean_attempt_err = _redact_sensitive_diagnostics(str(e))
+                print(f"[ingestion] {attempt_name} failed ({clean_attempt_err}).")
+                if logger.ffmpeg_cmd:
+                    print(f"[ingestion] FFmpeg command line: {logger.ffmpeg_cmd}")
+                if logger.ffmpeg_stderr:
+                    print(f"[ingestion] FFmpeg stderr:\n  " + "\n  ".join(logger.ffmpeg_stderr[-8:]))
 
         if not download_success:
-            fallback_opts = dict(ydl_opts)
-            fallback_opts["format"] = "bv*[height<=1080]+ba/b/best"
-            if "extractor_args" in fallback_opts:
-                fallback_opts.pop("extractor_args", None)
-            try:
-                with self._safe_youtube_dl(fallback_opts) as ydl:
-                    ydl.download([self.url])
-            except Exception as e:
-                raise RuntimeError(f"yt-dlp failed to download the video section after fallback:\n{e}") from e
+            elapsed = time.time() - start_wall_time
+            if elapsed < max_section_download_sec:
+                # Fallback to video_slicer.slice_youtube_video if available
+                try:
+                    from video_slicer import slice_youtube_video
+                    print(f"[ingestion] Engaging video_slicer fallback for [{start_sec:.1f}s -> {end_sec:.1f}s]...")
+                    s_res = slice_youtube_video(
+                        url=self.url,
+                        start_time=start_sec,
+                        duration=end_sec - start_sec,
+                        output_path=target_path,
+                    )
+                    if os.path.exists(s_res) and os.path.getsize(s_res) > 1024:
+                        return s_res
+                except Exception as slice_err:
+                    clean_slice_err = _redact_sensitive_diagnostics(str(slice_err))
+                    print(f"[ingestion] video_slicer fallback failed: {clean_slice_err}")
+            else:
+                print(
+                    f"[ingestion] Section download budget exceeded ({elapsed:.1f}s >= {max_section_download_sec:.0f}s). "
+                    "Skipping video_slicer fallback."
+                )
+
+            err_details = []
+            if last_logger:
+                if last_logger.ffmpeg_cmd:
+                    err_details.append(f"FFmpeg command arguments:\n{last_logger.ffmpeg_cmd}")
+                if last_logger.ffmpeg_stderr:
+                    err_details.append("FFmpeg stderr:\n" + "\n".join(last_logger.ffmpeg_stderr))
+                recent_logs = "\n".join(last_logger.messages[-15:])
+                err_details.append(f"Recent yt-dlp logs:\n{recent_logs}")
+
+            full_details_str = ("\n" + "\n".join(err_details)) if err_details else ""
+            clean_last_err = _redact_sensitive_diagnostics(str(last_error))
+            raise RuntimeError(
+                f"yt-dlp failed to download the video section [{start_sec:.1f}s -> {end_sec:.1f}s] "
+                f"for video '{video_id}':\n{clean_last_err}{full_details_str}"
+            ) from last_error
 
         candidates = [
             os.path.join(self.download_dir, f)
@@ -612,10 +770,16 @@ class YouTubeIngestion:
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", target_path,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as te:
+            clean_te = _redact_sensitive_diagnostics(str(te))
+            raise RuntimeError(f"FFmpeg normalization timed out after 60s:\n{clean_te}") from te
+
         if (res.returncode != 0 or not os.path.exists(target_path)
                 or os.path.getsize(target_path) < 1024):
-            raise RuntimeError(f"FFmpeg conversion failed:\n{res.stderr}")
+            clean_stderr = _redact_sensitive_diagnostics(res.stderr)
+            raise RuntimeError(f"FFmpeg conversion failed:\n{clean_stderr}")
 
         try:
             os.remove(source_path)
