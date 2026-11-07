@@ -11,7 +11,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-PROFILE_FILE = "channel_profile.json"
+PROFILE_FILE = os.getenv("CHANNEL_PROFILE_FILE", "channel_profile.json")
 PERFORMANCE_CACHE_FILE = "channel_performance.json"
 CHANNEL_HANDLE = "@dr.donut_clipzzz"
 CHANNEL_URL = f"https://www.youtube.com/{CHANNEL_HANDLE}"

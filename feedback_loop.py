@@ -20,7 +20,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from channel_profile import PROFILE_FILE, load_channel_profile, save_channel_profile
 
-LEARNING_DB_FILE = "learning_database.json"
+LEARNING_DB_FILE = os.getenv("LEARNING_DATABASE_FILE", "learning_database.json")
 PERFORMANCE_CACHE_FILE = "channel_performance.json"
 CHANNEL_HANDLE = "@dr.donut_clipzzz"
 COOKIE_FILE = "cookies.txt"

@@ -234,6 +234,15 @@ jobs:
           echo "=== Running Test Suite (pytest -q) ==="
           pytest -q
 
+      - name: Runner Disk Space & Pip Cache Diagnostics
+        run: |
+          echo "=== Runner Disk Space ==="
+          df -h
+          echo "=== Pip Cache Directory ==="
+          python -m pip cache dir || true
+          echo "=== Pip Cache Size ==="
+          du -sh "$(python -m pip cache dir)" 2>/dev/null || echo "Pip cache not yet populated"
+
       - name: Run Daily Autopilot Pipeline
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -316,6 +325,7 @@ jobs:
           echo "DRY_RUN_INPUT=$INPUT_DRY_RUN"
           echo "SCHEDULED_PUBLISH=$VAR_ENABLE_SCHEDULED_PUBLISH"
           echo "FINAL_PUBLISH_MODE=$PUBLISH_OPT_IN"
+          echo "FINAL_PUBLISH_MODE=$PUBLISH_OPT_IN" >> "$GITHUB_ENV"
           if [ "$PUBLISH_OPT_IN" = "true" ]; then
             echo "PUBLISH MODE: ENABLED"
           else
@@ -356,7 +366,7 @@ jobs:
           fi
 
       - name: Commit Processed Stream & Learning State
-        if: success()
+        if: success() && env.FINAL_PUBLISH_MODE == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -408,7 +418,7 @@ jobs:
           fi
 
       - name: Cleanup Uploaded R2 Video Backups
-        if: success()
+        if: success() && env.FINAL_PUBLISH_MODE == 'true'
         env:
           R2_ENDPOINT_URL: ${{ secrets.BACKUP_STORAGE_ENDPOINT || vars.BACKUP_STORAGE_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.BACKUP_STORAGE_ACCESS_KEY_ID }}
@@ -417,3 +427,13 @@ jobs:
           R2_REGION: ${{ vars.BACKUP_STORAGE_REGION || 'auto' }}
         run: |
           python -u -c "import backup_storage; backup_storage.cleanup_uploaded_storage_backups_cli()"
+
+      - name: Runner Storage Cleanup & Diagnostics
+        if: always()
+        run: |
+          echo "=== Scrubbing Transient Media & Slices ==="
+          rm -rf downloads/* output/* test_output/* scratch/* 2>/dev/null || true
+          echo "=== Final Runner Disk Space ==="
+          df -h
+          echo "=== Final Pip Cache Size ==="
+          du -sh "$(python -m pip cache dir)" 2>/dev/null || echo "No pip cache found"

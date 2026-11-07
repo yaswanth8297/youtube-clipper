@@ -69,9 +69,11 @@ except ImportError:
 DEFAULT_CHANNEL_ID = "UCPYZ-R5LQGMeU7QikgxmH8Q"
 FALLBACK_CHANNEL_ID = "UC6z-iH6Yj3S46u_vL0V5Fzg"
 DEFAULT_HANDLE = "@DrDonutt"
-PROCESSED_FILE = "processed_videos.txt"
+DEFAULT_PROCESSED_FILE = "processed_videos.txt"
+PROCESSED_FILE = os.getenv("PROCESSED_VIDEOS_FILE", DEFAULT_PROCESSED_FILE)
 LEGACY_JSON_FILE = "processed_videos.json"
-UPLOADED_CLIPS_FILE = "uploaded_clips.json"
+DEFAULT_UPLOADED_CLIPS_FILE = "uploaded_clips.json"
+UPLOADED_CLIPS_FILE = os.getenv("UPLOADED_CLIPS_FILE", DEFAULT_UPLOADED_CLIPS_FILE)
 COOKIE_FILE = "cookies.txt"
 
 # Daily 3-5 Shorts Quota Configuration
@@ -1473,6 +1475,10 @@ def run_daily_autopilot(
     or until candidate material across available sources is exhausted.
     """
     t_start = time.time()
+    if state_file == DEFAULT_PROCESSED_FILE and os.getenv("PROCESSED_VIDEOS_FILE"):
+        state_file = os.getenv("PROCESSED_VIDEOS_FILE")
+    if uploaded_clips_file == DEFAULT_UPLOADED_CLIPS_FILE and os.getenv("UPLOADED_CLIPS_FILE"):
+        uploaded_clips_file = os.getenv("UPLOADED_CLIPS_FILE")
     if reserve_queue_file == DEFAULT_RESERVE_QUEUE_FILE and os.getenv("RESERVE_QUEUE_FILE"):
         reserve_queue_file = os.getenv("RESERVE_QUEUE_FILE")
     if max_candidates_to_evaluate is None:
@@ -2034,10 +2040,17 @@ def run_daily_autopilot(
         print(f"DAILY TARGET: {DAILY_UPLOAD_TARGET}")
         print("=" * 60 + "\n")
 
+        MAX_CANDIDATE_ATTEMPTS = max(target_quota * 4, 15)
         attempt_index = 0
         source_upload_count = 0
+        attempted_candidate_keys: Set[str] = set()
 
         while candidate_queue:
+            # Strict retry ceiling check
+            if attempt_index >= MAX_CANDIDATE_ATTEMPTS:
+                print(f"[Autopilot] Maximum candidate attempt limit reached ({attempt_index}/{MAX_CANDIDATE_ATTEMPTS}). Halting queue iteration.")
+                break
+
             # Check stopping condition
             if publish and (uploaded_count >= target_quota or (source_upload_count + prior_upload_count) >= target_quota):
                 print(f"[Autopilot Publishing] Reached quota goal: {uploaded_count}/{target_quota} uploaded today ({source_upload_count + prior_upload_count}/{target_quota} this source). Stopping queue.")
@@ -2047,6 +2060,11 @@ def run_daily_autopilot(
                 break
 
             candidate = candidate_queue.pop(0)
+            cand_key = candidate.get("reserve_id") or f"{candidate.get('source_video_id', src_id)}_{candidate.get('refined_start')}_{candidate.get('refined_end')}_{candidate.get('title')}"
+            if cand_key in attempted_candidate_keys:
+                print(f"[Autopilot] Candidate '{candidate.get('title')}' ({cand_key}) was already attempted in this run. Skipping duplicate retry.")
+                continue
+            attempted_candidate_keys.add(cand_key)
             attempt_index += 1
             active_rank = (uploaded_count if publish else rendered_count) + 1
 
@@ -2101,42 +2119,84 @@ def run_daily_autopilot(
                 print(f"[Autopilot Rendering] Error rendering candidate #{attempt_index}: {e}")
                 print("Render: FAIL")
                 failed_count += 1
+                if candidate.get("reserve_id") and reserve_queue_file:
+                    try:
+                        from reserve_queue import mark_reserve_clip_failed
+                        mark_reserve_clip_failed(candidate["reserve_id"], f"Render error: {e}", filepath=reserve_queue_file)
+                    except Exception as m_err:
+                        print(f"[Autopilot Reserve] Notice marking reserve clip failed: {m_err}")
+
                 if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                     next_cand = backup_pool.pop(0)
-                    candidate_queue.append(next_cand)
-                    retries_count_total += 1
-                    print(f"[Autopilot Recovery] Added backup candidate after render error: '{next_cand.get('title')}'")
+                    next_key = next_cand.get("reserve_id") or f"{next_cand.get('source_video_id', src_id)}_{next_cand.get('refined_start')}_{next_cand.get('refined_end')}_{next_cand.get('title')}"
+                    if next_key not in attempted_candidate_keys:
+                        candidate_queue.append(next_cand)
+                        retries_count_total += 1
+                        print(f"[Autopilot Recovery] Added backup candidate after render error: '{next_cand.get('title')}'")
                 elif reserve_queue_file and ((uploaded_count if publish else rendered_count) < target_quota):
                     try:
                         from reserve_queue import pop_next_reserve_clip
-                        next_res = pop_next_reserve_clip(filepath=reserve_queue_file, uploaded_clips_file=uploaded_clips_file)
+                        next_res = pop_next_reserve_clip(
+                            filepath=reserve_queue_file,
+                            uploaded_clips_file=uploaded_clips_file,
+                            exclude_ids=attempted_candidate_keys,
+                        )
                         if next_res:
-                            candidate_queue.append(next_res)
-                            retries_count_total += 1
-                            print(f"[Autopilot Recovery] Added persistent reserve clip after render error: '{next_res.get('title')}'")
+                            res_key = next_res.get("reserve_id") or f"{next_res.get('source_video_id')}_{next_res.get('refined_start')}_{next_res.get('refined_end')}_{next_res.get('title')}"
+                            if res_key not in attempted_candidate_keys:
+                                candidate_queue.append(next_res)
+                                retries_count_total += 1
+                                print(f"[Autopilot Recovery] Added persistent reserve clip after render error: '{next_res.get('title')}'")
                     except Exception as res_err:
                         print(f"[Autopilot Recovery] Notice popping reserve clip: {res_err}")
                 continue
 
             val_result = candidate.get("validation_result")
-            val_dict = val_result.to_dict() if (val_result is not None and hasattr(val_result, "to_dict")) else {}
-            if val_result is not None and not getattr(val_result, "is_valid", True):
-                print(f"[Autopilot Quality Gate] Short #{attempt_index} FAILED visual validation ({val_result.failure_reasons}). WILL NOT UPLOAD.")
-                print(f"Quality: FAIL (Visual validation: {val_result.failure_reasons})")
+            if isinstance(val_result, dict):
+                val_dict = val_result
+                is_val_valid = val_result.get("is_valid", True)
+                val_fail_reasons = val_result.get("failure_reasons", [])
+            elif val_result is not None:
+                val_dict = val_result.to_dict() if hasattr(val_result, "to_dict") else {}
+                is_val_valid = getattr(val_result, "is_valid", True)
+                val_fail_reasons = getattr(val_result, "failure_reasons", [])
+            else:
+                val_dict = {}
+                is_val_valid = True
+                val_fail_reasons = []
+
+            if not is_val_valid:
+                print(f"[Autopilot Quality Gate] Short #{attempt_index} FAILED visual validation ({val_fail_reasons}). WILL NOT UPLOAD.")
+                print(f"Quality: FAIL (Visual validation: {val_fail_reasons})")
                 failed_count += 1
+                if candidate.get("reserve_id") and reserve_queue_file:
+                    try:
+                        from reserve_queue import mark_reserve_clip_failed
+                        mark_reserve_clip_failed(candidate["reserve_id"], f"Validation failure: {val_fail_reasons}", filepath=reserve_queue_file)
+                    except Exception as m_err:
+                        print(f"[Autopilot Reserve] Notice marking reserve clip failed: {m_err}")
+
                 if backup_pool and ((uploaded_count if publish else rendered_count) < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                     next_cand = backup_pool.pop(0)
-                    candidate_queue.append(next_cand)
-                    retries_count_total += 1
-                    print(f"[Autopilot Recovery] Added backup candidate after validation failure: '{next_cand.get('title')}'")
+                    next_key = next_cand.get("reserve_id") or f"{next_cand.get('source_video_id', src_id)}_{next_cand.get('refined_start')}_{next_cand.get('refined_end')}_{next_cand.get('title')}"
+                    if next_key not in attempted_candidate_keys:
+                        candidate_queue.append(next_cand)
+                        retries_count_total += 1
+                        print(f"[Autopilot Recovery] Added backup candidate after validation failure: '{next_cand.get('title')}'")
                 elif reserve_queue_file and ((uploaded_count if publish else rendered_count) < target_quota):
                     try:
                         from reserve_queue import pop_next_reserve_clip
-                        next_res = pop_next_reserve_clip(filepath=reserve_queue_file, uploaded_clips_file=uploaded_clips_file)
+                        next_res = pop_next_reserve_clip(
+                            filepath=reserve_queue_file,
+                            uploaded_clips_file=uploaded_clips_file,
+                            exclude_ids=attempted_candidate_keys,
+                        )
                         if next_res:
-                            candidate_queue.append(next_res)
-                            retries_count_total += 1
-                            print(f"[Autopilot Recovery] Added persistent reserve clip after validation failure: '{next_res.get('title')}'")
+                            res_key = next_res.get("reserve_id") or f"{next_res.get('source_video_id')}_{next_res.get('refined_start')}_{next_res.get('refined_end')}_{next_res.get('title')}"
+                            if res_key not in attempted_candidate_keys:
+                                candidate_queue.append(next_res)
+                                retries_count_total += 1
+                                print(f"[Autopilot Recovery] Added persistent reserve clip after validation failure: '{next_res.get('title')}'")
                     except Exception as res_err:
                         print(f"[Autopilot Recovery] Notice popping reserve clip: {res_err}")
                 continue
@@ -2299,17 +2359,25 @@ def run_daily_autopilot(
                                 pass
                         if backup_pool and (uploaded_count < target_quota) and ((source_upload_count + prior_upload_count) < target_quota):
                             next_cand = backup_pool.pop(0)
-                            candidate_queue.append(next_cand)
-                            retries_count_total += 1
-                            print(f"[Autopilot Recovery] Added backup candidate after upload failure: '{next_cand.get('title')}'")
+                            next_key = next_cand.get("reserve_id") or f"{next_cand.get('source_video_id', src_id)}_{next_cand.get('refined_start')}_{next_cand.get('refined_end')}_{next_cand.get('title')}"
+                            if next_key not in attempted_candidate_keys:
+                                candidate_queue.append(next_cand)
+                                retries_count_total += 1
+                                print(f"[Autopilot Recovery] Added backup candidate after upload failure: '{next_cand.get('title')}'")
                         elif reserve_queue_file and (uploaded_count < target_quota):
                             try:
                                 from reserve_queue import pop_next_reserve_clip
-                                next_res = pop_next_reserve_clip(filepath=reserve_queue_file, uploaded_clips_file=uploaded_clips_file)
+                                next_res = pop_next_reserve_clip(
+                                    filepath=reserve_queue_file,
+                                    uploaded_clips_file=uploaded_clips_file,
+                                    exclude_ids=attempted_candidate_keys,
+                                )
                                 if next_res:
-                                    candidate_queue.append(next_res)
-                                    retries_count_total += 1
-                                    print(f"[Autopilot Recovery] Added persistent reserve clip after upload failure: '{next_res.get('title')}'")
+                                    res_key = next_res.get("reserve_id") or f"{next_res.get('source_video_id')}_{next_res.get('refined_start')}_{next_res.get('refined_end')}_{next_res.get('title')}"
+                                    if res_key not in attempted_candidate_keys:
+                                        candidate_queue.append(next_res)
+                                        retries_count_total += 1
+                                        print(f"[Autopilot Recovery] Added persistent reserve clip after upload failure: '{next_res.get('title')}'")
                             except Exception as res_err:
                                 print(f"[Autopilot Recovery] Notice popping reserve clip: {res_err}")
                         print(f"\nUPLOAD ATTEMPT #{upload_attempts}")
@@ -2416,7 +2484,7 @@ def run_daily_autopilot(
             print("ERROR: PUBLISHING WAS AUTHORIZED BUT NO UPLOAD ATTEMPT OCCURRED")
     else:
         print("PUBLISHING DISABLED — NO UPLOAD WILL BE ATTEMPTED")
-        keep_output = True
+        keep_output = os.environ.get("KEEP_OUTPUT", "").lower() in ("1", "true", "yes")
 
     # Gradual durable backup preparation (render & store surplus backups up to run limit)
     if reserve_queue_file:

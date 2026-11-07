@@ -3,7 +3,7 @@ import json
 import time
 import hashlib
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set
 
 DEFAULT_RESERVE_QUEUE_FILE = "reserve_queue.json"
 RESERVE_QUEUE_FILE = os.getenv("RESERVE_QUEUE_FILE", DEFAULT_RESERVE_QUEUE_FILE)
@@ -138,7 +138,13 @@ def save_reserve_queue(queue: List[Dict[str, Any]], filepath: Optional[str] = No
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         tmp_file = f"{path}.tmp.{os.getpid()}"
         with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(queue, f, indent=2, ensure_ascii=False)
+            json.dump(
+                queue,
+                f,
+                indent=2,
+                ensure_ascii=False,
+                default=lambda o: o.to_dict() if hasattr(o, "to_dict") else str(o),
+            )
         if os.path.exists(path):
             os.replace(tmp_file, path)
         else:
@@ -261,12 +267,21 @@ def add_candidate_to_reserve(
     return True, reserve_id
 
 
+_in_flight_session_reserve_ids: Set[str] = set()
+
+
+def reset_session_reserve_in_flight() -> None:
+    """Resets in-flight session reserve IDs for clean test isolation."""
+    _in_flight_session_reserve_ids.clear()
+
+
 def get_available_reserve_clips(
     queue: Optional[List[Dict[str, Any]]] = None,
     filepath: Optional[str] = None,
     uploaded_clips_file: Optional[str] = None,
+    exclude_ids: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    """Returns all ready, un-uploaded reserve clips sorted by viral score."""
+    """Returns all reserve clips currently waiting in reserve and not yet uploaded."""
     path = filepath or os.getenv("RESERVE_QUEUE_FILE", RESERVE_QUEUE_FILE)
     if queue is None:
         queue = load_reserve_queue(filepath=path)
@@ -276,10 +291,29 @@ def get_available_reserve_clips(
     from daily_autopilot import is_clip_already_uploaded, load_uploaded_clips
     uploaded_records = load_uploaded_clips(filepath=uploaded_clips_file or "uploaded_clips.json")
 
+    excluded_set = set(exclude_ids) if exclude_ids else set()
+
     available = []
     for item in queue:
-        if item.get("status") not in ("waiting_in_reserve", "selected_for_publishing"):
+        st = item.get("status")
+        # Allow waiting clips as well as interrupted clips from dead previous runners
+        if st not in ("waiting_in_reserve", "selected_for_publishing"):
             continue
+
+        res_id = item.get("reserve_id")
+        # Never re-select an item actively in-flight in this session or explicitly excluded
+        if res_id:
+            if res_id in excluded_set or res_id in _in_flight_session_reserve_ids:
+                continue
+
+        # In live production/dry-run execution, skip any legacy dummy/mock test entries
+        # that may have been committed to persistent reserve storage.
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            src_id = str(item.get("source_video_id", ""))
+            src_url = str(item.get("source_url", ""))
+            if src_id in ("test_src", "test_stream") or "test_src" in src_url:
+                continue
+
         # Verify not already uploaded
         if is_clip_already_uploaded(item, uploaded_clips=uploaded_records):
             item["status"] = "uploaded"
@@ -300,16 +334,24 @@ def pop_next_reserve_clip(
     queue: Optional[List[Dict[str, Any]]] = None,
     filepath: Optional[str] = None,
     uploaded_clips_file: Optional[str] = None,
+    exclude_ids: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pops the best available reserve clip and marks it 'selected_for_publishing'."""
     path = filepath or os.getenv("RESERVE_QUEUE_FILE", RESERVE_QUEUE_FILE)
     raw_queue = load_reserve_queue(filepath=path) if queue is None else queue
-    available = get_available_reserve_clips(queue=raw_queue, filepath=path, uploaded_clips_file=uploaded_clips_file)
+    available = get_available_reserve_clips(
+        queue=raw_queue,
+        filepath=path,
+        uploaded_clips_file=uploaded_clips_file,
+        exclude_ids=exclude_ids,
+    )
     if not available:
         return None
 
     chosen = available[0]
     chosen_id = chosen.get("reserve_id")
+    if chosen_id:
+        _in_flight_session_reserve_ids.add(chosen_id)
 
     # Update status in the persistent queue
     for item in raw_queue:
@@ -341,6 +383,7 @@ def mark_reserve_clip_uploaded(
             updated = True
             break
     if updated:
+        _in_flight_session_reserve_ids.discard(reserve_id)
         save_reserve_queue(queue, filepath=path)
         print(f"[Reserve Queue] Marked '{reserve_id}' as uploaded with YouTube ID {youtube_video_id}")
     return updated
@@ -365,6 +408,7 @@ def mark_reserve_clip_failed(
             updated = True
             break
     if updated:
+        _in_flight_session_reserve_ids.discard(reserve_id)
         save_reserve_queue(queue, filepath=path)
         print(f"[Reserve Queue] Marked '{reserve_id}' as failed: {reason}")
     return updated
