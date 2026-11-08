@@ -1421,7 +1421,7 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-02T12:29:57.337518+00:00",
     "uploaded_at": null,
     "youtube_video_id": null
@@ -1981,10 +1981,11 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-07T05:05:18.669164+00:00",
-    "uploaded_at": null,
-    "youtube_video_id": null
+    "uploaded_at": "2026-11-08T13:03:02.406958+00:00",
+    "youtube_video_id": "0L0AQ64nxls",
+    "selected_at": "2026-11-08T12:59:10.467252+00:00"
   },
   {
     "reserve_id": "75R_qjQStow_11777_11810_f31dec",
@@ -2021,10 +2022,11 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-07T05:05:18.672690+00:00",
-    "uploaded_at": null,
-    "youtube_video_id": null
+    "uploaded_at": "2026-11-08T13:05:06.143864+00:00",
+    "youtube_video_id": "ADGHh8WFPxc",
+    "selected_at": "2026-11-08T12:59:10.484360+00:00"
   },
   {
     "reserve_id": "75R_qjQStow_8405_8438_f2a904",
