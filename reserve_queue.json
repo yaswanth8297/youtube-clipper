@@ -2587,5 +2587,45 @@
     "added_at": "2026-11-07T12:57:32.439055+00:00",
     "uploaded_at": null,
     "youtube_video_id": null
+  },
+  {
+    "reserve_id": "iIvxI16xr4w_1014_1062_d85c46",
+    "source_video_id": "iIvxI16xr4w",
+    "source_title": "",
+    "source_url": "https://www.youtube.com/watch?v=iIvxI16xr4w",
+    "clip_start": 1014.96,
+    "clip_end": 1062.15,
+    "refined_start": 1014.96,
+    "refined_end": 1062.15,
+    "duration": 47.2,
+    "title": "When Your Teammate Tries To Explain This Play 💀",
+    "description": "DrDonut with an unbelievable moment during the stream! Watch the madness unfold.\n\nCredit: DrDonut\nOriginal Stream: https://youtube.com/@DrDonut\n\nSubscribe for daily DrDonut clips! 🚀",
+    "tags": [
+      "DrDonut",
+      "Minecraft",
+      "Lifesteal",
+      "Shorts"
+    ],
+    "hashtags": "#DrDonut #Minecraft #Shorts",
+    "quality_scores": {
+      "viral_score": 79.0,
+      "standalone_score": 8.0,
+      "hook_score": 15.0,
+      "payoff_score": 16.0,
+      "title_accuracy_score": 8.5
+    },
+    "viral_score": 79.0,
+    "standalone_score": 8.0,
+    "tier": "TIER_B",
+    "scroll_stop_worthy": true,
+    "transcript_text": "[16:52.4 -> 16:57.3] 555M where everything inside is priced\n[16:55.0 -> 16:59.3] 555 million. And then I placed down\n[16:57.3 -> 17:01.2] three fake items. And since an elytra\n[16:59.3 -> 17:02.8] goes for more than 600 million, he will\n[17:01.2 -> 17:04.4] try to buy the fake elytra. But let's\n[17:02.8 -> 17:08.1] see if it's actually going to work. You\n[17:04.4 -> 17:09.5] can only buy one item though. Okay,\n[17:08.1 -> 17:11.0] bro. It's not a trap.\n[17:09.5 -> 17:15.2] >> I'll buy the elytra.\n[17:11.0 -> 17:16.2] >> Okay, pay me. Pay me first.\n[17:15.2 -> 17:18.2] >> 20.\n[17:16.2 -> 17:19.8] >> Okay, you can have it, bro. Um, no\n[17:18.2 -> 17:21.0] refunds though. Okay, no refunds.\n[17:19.8 -> 17:23.8] >> What?\n[17:21.0 -> 17:25.2] No refunds, bro. [laughter]\n[17:23.8 -> 17:25.8] >> Get out, bro. Get out. Get out. Get out.\n[17:25.2 -> 17:27.7] Go. Get out.\n[17:25.8 -> 17:29.5] >> Yo, he actually got scared by that.\n[17:27.7 -> 17:31.8] That's so much money. That's so worth\n[17:29.5 -> 17:34.1] it. $500 million just to build a map\n[17:31.8 -> 17:34.9] art, bro. Oh, he's got to use that on\n[17:34.1 -> 17:37.0] way more people.\n[17:34.9 -> 17:38.0] >> What is that? A popular map art. He\n[17:37.0 -> 17:39.2] shouldn't spread it either cuz if\n[17:38.0 -> 17:41.0] everyone starts to know it exists, the\n[17:39.2 -> 17:43.0] the method is not going to work anymore.",
+    "video_path": null,
+    "rendered": false,
+    "validated": false,
+    "storage": null,
+    "status": "waiting_in_reserve",
+    "added_at": "2026-11-09T12:57:42.371669+00:00",
+    "uploaded_at": null,
+    "youtube_video_id": null
   }
 ]
