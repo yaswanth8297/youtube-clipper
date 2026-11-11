@@ -541,10 +541,11 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-01T11:49:17.123250+00:00",
-    "uploaded_at": null,
-    "youtube_video_id": null
+    "uploaded_at": "2026-11-11T12:59:43.365193+00:00",
+    "youtube_video_id": "cRD3ZYtR17o",
+    "selected_at": "2026-11-11T12:55:37.280646+00:00"
   },
   {
     "reserve_id": "T8MYdi4sFKU_6277_6318_54a8ae",
@@ -581,10 +582,13 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "failed",
     "added_at": "2026-11-01T11:49:17.139001+00:00",
     "uploaded_at": null,
-    "youtube_video_id": null
+    "youtube_video_id": null,
+    "selected_at": "2026-11-11T12:57:08.303444+00:00",
+    "failure_reason": "Duplicate upload aborted: 'He Refused To Let Him Get His Diamonds 💀 #Shorts' already exists on target channel.",
+    "failed_at": "2026-11-11T13:03:54.894781+00:00"
   },
   {
     "reserve_id": "T8MYdi4sFKU_8420_8449_f49cb2",
@@ -621,10 +625,11 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-01T11:49:17.157005+00:00",
-    "uploaded_at": null,
-    "youtube_video_id": null
+    "uploaded_at": "2026-11-11T13:05:20.881733+00:00",
+    "youtube_video_id": "Fr4dkLDMvPk",
+    "selected_at": "2026-11-11T13:03:54.911066+00:00"
   },
   {
     "reserve_id": "T8MYdi4sFKU_6531_6560_858355",
@@ -2063,10 +2068,11 @@
     "rendered": false,
     "validated": false,
     "storage": null,
-    "status": "waiting_in_reserve",
+    "status": "uploaded",
     "added_at": "2026-11-07T05:05:18.676002+00:00",
-    "uploaded_at": null,
-    "youtube_video_id": null
+    "uploaded_at": "2026-11-11T13:01:54.176057+00:00",
+    "youtube_video_id": "4rAh1x17YkE",
+    "selected_at": "2026-11-11T12:55:37.294366+00:00"
   },
   {
     "reserve_id": "75R_qjQStow_10791_10829_ebe572",
