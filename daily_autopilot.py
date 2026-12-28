@@ -106,6 +106,7 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
+        "source_address": "0.0.0.0",
         # Explicitly use Node.js for YouTube's current JavaScript challenges.
         "js_runtimes": {
             "node": {}

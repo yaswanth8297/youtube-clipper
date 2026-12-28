@@ -32,6 +32,7 @@ def get_feedback_ydl_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[s
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
+        "source_address": "0.0.0.0",
         "js_runtimes": {
             "node": {}
         },

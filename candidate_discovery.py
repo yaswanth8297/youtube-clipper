@@ -4,7 +4,7 @@ Implements full-source candidate coverage across multiple independent signals:
 1. Audience Engagement Heatmap (YouTube replay/retention peaks)
 2. Audio Volume & Energy Spikes (RMS energy peaks, sudden dynamic onset, crest factor)
 3. Transcript Hooks & Curiosity Triggers (questions, conflict, high-stakes phrases)
-4. Emotion & Speech Intensity (rapid speech rate, shouting, exclamations, all-caps)
+4. Emotion & Speech Intensity (rapid spe    ech rate, shouting, exclamations, all-caps)
 5. Laughter & Dramatic Reactions (laughter tokens, shock expressions)
 6. Narrative Climax & Payoffs (setup -> twist -> resolution arcs)
 7. Visual Activity & Scene Transitions (fast gameplay cuts, rapid motion)
@@ -201,6 +201,7 @@ def fetch_source_captions(
             "writesubtitles": True,
             "writeautomaticsub": True,
             "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "en-auto"],
+            "source_address": "0.0.0.0",
             "js_runtimes": {
                 "node": {}
             },

@@ -65,6 +65,7 @@ def slice_youtube_video(
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "source_address": "0.0.0.0",
         "js_runtimes": {
             "node": {}
         },

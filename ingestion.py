@@ -248,6 +248,7 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
+            "source_address": "0.0.0.0",
             "js_runtimes": {
                 "node": {}
             },
@@ -286,6 +287,7 @@ class YouTubeIngestion:
                 "quiet": True,
                 "no_warnings": True,
                 "skip_download": True,
+                "source_address": "0.0.0.0",
                 "js_runtimes": {
                     "node": {}
                 },
@@ -448,11 +450,15 @@ class YouTubeIngestion:
             err_str = str(err).lower()
             return "sign in to confirm" in err_str or "bot" in err_str
 
+        def _is_unreachable_error(err: Exception) -> bool:
+            err_str = str(err).lower()
+            return "network is unreachable" in err_str or "errno 101" in err_str
+
         # Progressive multi-stage download attempts:
-        # Attempt 1: Configured primary format (HLS-prioritized audio + multi-client)
+        # Attempt 1: Configured primary format (HLS-prioritized audio + IPv4)
         # Attempt 2: Broad audio selector 'bestaudio/best' (preserves regression test behavior)
         # Attempt 3: Pure HLS audio selector (bypasses SABR/DASH IP-level 403 blocks)
-        # Attempt 4: Alternative player clients (mweb, android, ios)
+        # Attempt 4: Alternative player clients (web_safari, web_embedded)
         # Attempt 5: Low-resolution media container (worst[ext=mp4]/best) + FFmpeg lossless audio extract
         opts_stage2 = dict(ydl_opts)
         opts_stage2["format"] = "bestaudio/best"
@@ -494,12 +500,30 @@ class YouTubeIngestion:
 
             is_fmt = _is_format_error(e)
             is_403 = _is_403_or_forbidden(e)
+            is_unreach = _is_unreachable_error(e)
 
-            if not is_fmt and not is_403:
+            if not is_fmt and not is_403 and not is_unreach:
                 # Do NOT hide unrelated errors (e.g. network reset, permission denied)
                 raise
 
-            if is_fmt:
+            if is_unreach and "cookiefile" in ydl_opts:
+                clean_e = _redact_sensitive_diagnostics(str(e))
+                print(f"[ingestion] Primary audio download hit unreachable CDN node ({clean_e}). Retrying without cookies to get a runner-local CDN edge...")
+                opts_no_cookies = dict(ydl_opts)
+                opts_no_cookies.pop("cookiefile", None)
+                try:
+                    with self._safe_youtube_dl(opts_no_cookies) as ydl:
+                        ydl.download([self.url])
+                    download_success = True
+                    print("[ingestion] Audio download succeeded without cookies!")
+                except Exception as e2:
+                    last_error = e2
+                    if not (_is_format_error(e2) or _is_403_or_forbidden(e2) or _is_unreachable_error(e2)):
+                        raise
+            elif is_unreach:
+                clean_e = _redact_sensitive_diagnostics(str(e))
+                print(f"[ingestion] Primary audio download hit unreachable CDN node ({clean_e}). Engaging fallback cascade...")
+            elif is_fmt:
                 clean_e = _redact_sensitive_diagnostics(str(e))
                 print(f"[ingestion] Primary audio format selector failed ({clean_e}). Retrying with broad fallback 'bestaudio/best'...")
             elif is_403:
@@ -610,6 +634,7 @@ class YouTubeIngestion:
             "socket_timeout": 15,
             "progress_hooks": [_deadline_progress_hook],
             "format": format_selector,
+            "source_address": "0.0.0.0",
             "js_runtimes": {"node": {}},
             "outtmpl": temp_template,
             "merge_output_format": "mp4",

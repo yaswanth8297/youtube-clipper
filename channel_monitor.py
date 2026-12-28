@@ -99,6 +99,7 @@ def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
+            "source_address": "0.0.0.0",
             "js_runtimes": {
                 "node": {}
             },
