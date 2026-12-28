@@ -45,12 +45,8 @@ def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-                "player_skip": ["webpage", "configs"],
-            }
+        "js_runtimes": {
+            "node": {}
         },
     }
     if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:

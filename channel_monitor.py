@@ -99,11 +99,8 @@ def is_video_ready_for_clipping(video_url: str) -> Tuple[bool, str]:
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
+            "js_runtimes": {
+                "node": {}
             },
         }
         if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:

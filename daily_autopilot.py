@@ -101,18 +101,11 @@ XML_NAMESPACES = {
 
 
 def get_ytdlp_opts(extra_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Generates hardened yt-dlp options configured to bypass YouTube datacenter bot-checks."""
+    """Generates yt-dlp options using default player clients and Node.js JS runtime."""
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["ios", "android", "mweb", "web"],
-                "player_skip": ["webpage", "configs"],
-            }
-        },
         # Explicitly use Node.js for YouTube's current JavaScript challenges.
         "js_runtimes": {
             "node": {}

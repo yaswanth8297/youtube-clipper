@@ -248,18 +248,11 @@ class YouTubeIngestion:
             "fragment_retries": 10,
             "buffersize": 1024 * 64,
             "hls_prefer_native": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["ios", "android", "mweb", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
             "js_runtimes": {
                 "node": {}
             },
             "format": "bv*[height<=1080]+ba/b",
         }
-        ydl_opts["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         if self.ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_dir
 
@@ -293,13 +286,6 @@ class YouTubeIngestion:
                 "quiet": True,
                 "no_warnings": True,
                 "skip_download": True,
-                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["ios", "android", "mweb", "web"],
-                        "player_skip": ["webpage", "configs"],
-                    }
-                },
                 "js_runtimes": {
                     "node": {}
                 },
@@ -313,6 +299,19 @@ class YouTubeIngestion:
                     self._info_cache = ydl.extract_info(self.url, download=False)
             except Exception as e:
                 err_msg = str(e).lower()
+                if "cookiefile" in ydl_opts and (
+                    "page needs to be reloaded" in err_msg
+                    or "no player url available" in err_msg
+                ):
+                    print("[Ingestion] Retrying metadata extraction without cookies due to YouTube player/session error...")
+                    fallback_opts = dict(ydl_opts)
+                    fallback_opts.pop("cookiefile", None)
+                    try:
+                        with self._safe_youtube_dl(fallback_opts) as ydl:
+                            self._info_cache = ydl.extract_info(self.url, download=False)
+                        return self._info_cache or {}
+                    except Exception:
+                        pass
                 if "sign in to confirm" in err_msg or "bot" in err_msg:
                     print("\n" + "=" * 78)
                     print("[BOT VERIFICATION ERROR] YouTube requires authentication for this video.")
@@ -467,8 +466,7 @@ class YouTubeIngestion:
         opts_stage4["format"] = "bestaudio/best"
         opts_stage4["extractor_args"] = {
             "youtube": {
-                "player_client": ["mweb", "android", "ios"],
-                "player_skip": ["webpage", "configs"],
+                "player_client": ["web_safari", "web_embedded"],
             }
         }
         opts_stage4.pop("fixup", None)

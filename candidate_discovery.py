@@ -201,16 +201,9 @@ def fetch_source_captions(
             "writesubtitles": True,
             "writeautomaticsub": True,
             "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "en-auto"],
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["ios", "android", "mweb", "web"],
-                    "player_skip": ["webpage", "configs"],
-                }
-            },
             "js_runtimes": {
                 "node": {}
             },
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         }
         if hasattr(ingestion, "_apply_cookies"):
             ingestion._apply_cookies(ydl_opts, custom_cookie_file=ingestion.cookies_file)
